@@ -29,7 +29,7 @@ import java.util.TimeZone
 
 @MangaSourceParser("AQUAMANGA", "AquaReader", "en")
 internal class AquaReader(context: MangaLoaderContext) :
-    MadaraParser(context, MangaParserSource.AQUAMANGA, "aquareader.org", 20) {
+    MadaraParser(context, MangaParserSource.AQUAMANGA, "aquamanga.io", 20) {
 
     override val withoutAjax = true
     override val stylePage = ""
