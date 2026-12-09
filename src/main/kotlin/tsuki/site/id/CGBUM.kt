@@ -26,9 +26,23 @@ import tsuki.util.generateUid
 import tsuki.util.parseHtml
 import tsuki.util.src
 import tsuki.util.toAbsoluteUrl
-import tsuki.util.urlEncoded
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.EnumSet
 
 @MangaSourceParser("CGBUM", "CGBUM", "id")
@@ -37,11 +51,26 @@ class CGBUM(context: MangaLoaderContext) :
 
     override val configKeyDomain = ConfigKey.Domain("cgbum.com")
 
+    private val sid: String by lazy {
+        ByteArray(24).also(SecureRandom()::nextBytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
+    override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
+        .set("Referer", "https://$domain/")
+        .build()
+
+    @Volatile
+    private var grant: String = ""
+
+    @Volatile
+    private var tagsCache: Set<MangaTag>? = null
+
     override val availableSortOrders: Set<SortOrder> = setOf(
-        SortOrder.UPDATED,      // latest
-        SortOrder.ADDED,        // newest
-        SortOrder.ADDED_ASC,    // oldest
-        SortOrder.POPULARITY,   // views
+        SortOrder.UPDATED,
+        SortOrder.ADDED,
+        SortOrder.ADDED_ASC,
+        SortOrder.POPULARITY,
     )
 
     override val filterCapabilities = MangaListFilterCapabilities(
@@ -53,9 +82,7 @@ class CGBUM(context: MangaLoaderContext) :
 
     override suspend fun getFilterOptions(): MangaListFilterOptions {
         return MangaListFilterOptions(
-            availableTags = GENRES.map { genre ->
-                MangaTag(key = genre, title = genre, source = source)
-            }.toSet(),
+            availableTags = fetchGenres(),
             availableStates = EnumSet.of(
                 MangaState.ONGOING,
                 MangaState.FINISHED,
@@ -64,78 +91,70 @@ class CGBUM(context: MangaLoaderContext) :
                 ContentType.MANGA,
                 ContentType.MANHWA,
                 ContentType.MANHUA,
-                ContentType.HENTAI
+                ContentType.HENTAI,
             ),
         )
     }
 
+    private suspend fun fetchGenres(): Set<MangaTag> {
+        tagsCache?.let { return it }
+        val doc = webClient.httpGet("https://$domain/daftar-komik").parseHtml()
+        val tags = doc.select("#filterForm input[name=\"genres[]\"]").mapNotNull { input ->
+            val value = input.attr("value").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            MangaTag(key = value, title = value, source = source)
+        }.toSet()
+        tagsCache = tags
+        return tags
+    }
+
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
         val url = if (!filter.query.isNullOrBlank()) {
-            buildSearchUrl(page, filter.query.urlEncoded())
+            "https://$domain/cari".toHttpUrl().newBuilder()
+                .addQueryParameter("q", filter.query)
+                .addQueryParameter("sort", "relevance")
+                .apply { if (page > 1) addQueryParameter("page", page.toString()) }
+                .build()
+                .toString()
         } else {
-            buildBrowseUrl(page, order, filter)
-        }
-        val doc = webClient.httpGet(url).parseHtml()
-
-        val cards = doc.select("article.comic-card")
-        return if (cards.isEmpty()) emptyList() else cards.mapNotNull { parseMangaCard(it) }
-    }
-
-    private fun buildSearchUrl(page: Int, query: String): String {
-        return buildString {
-            append("https://$domain/cari?q=")
-            append(query.urlEncoded().replace("%20", "+"))
-            if (page > 1) {
-                append("&page=")
-                append(page)
-            }
-        }
-    }
-
-    private fun buildBrowseUrl(page: Int, order: SortOrder, filter: MangaListFilter): String {
-        return buildString {
-            append("https://$domain/daftar-komik?")
-            append("type=")
-            filter.types.firstOrNull()?.let { type ->
-                append(
-                    when (type) {
+            "https://$domain/daftar-komik".toHttpUrl().newBuilder().apply {
+                filter.types.firstOrNull()?.let { type ->
+                    val t = when (type) {
                         ContentType.MANGA -> "manga"
                         ContentType.MANHWA -> "manhwa"
                         ContentType.MANHUA -> "manhua"
                         ContentType.HENTAI -> "pornhwa"
-                        else -> {}
+                        else -> null
                     }
-                )
-            }
-            append("&status=")
-            filter.states.firstOrNull()?.let { state ->
-                append(
-                    when (state) {
+                    if (t != null) addQueryParameter("type", t)
+                }
+                filter.states.firstOrNull()?.let { state ->
+                    val s = when (state) {
                         MangaState.ONGOING -> "ongoing"
                         MangaState.FINISHED -> "tamat"
-                        else -> {}
+                        else -> null
                     }
-                )
-            }
-            append("&sort=")
-            append(
-                when (order) {
-                    SortOrder.UPDATED -> "latest"
-                    SortOrder.ADDED -> "newest"
-                    SortOrder.ADDED_ASC -> "oldest"
-                    SortOrder.POPULARITY -> "views"
-                    else -> "latest"
+                    if (s != null) addQueryParameter("status", s)
                 }
-            )
-            filter.tags.take(3).forEach { tag ->
-                append("&genres%5B%5D=")
-                append(tag.key)
-            }
-            if (page > 1) {
-                append("&page=")
-                append(page)
-            }
+                addQueryParameter(
+                    "sort",
+                    when (order) {
+                        SortOrder.UPDATED -> "latest"
+                        SortOrder.ADDED -> "newest"
+                        SortOrder.ADDED_ASC -> "oldest"
+                        SortOrder.POPULARITY -> "views"
+                        else -> "latest"
+                    },
+                )
+                filter.tags.forEach { tag ->
+                    addQueryParameter("genres[]", tag.key)
+                }
+                if (page > 1) addQueryParameter("page", page.toString())
+            }.build().toString()
         }
+
+        val doc = webClient.httpGet(url).parseHtml()
+        val cards = doc.select("article.comic-card")
+        return if (cards.isEmpty()) emptyList() else cards.mapNotNull { parseMangaCard(it) }
     }
 
     private fun parseMangaCard(card: Element): Manga? {
@@ -186,19 +205,41 @@ class CGBUM(context: MangaLoaderContext) :
         val fullUrl = manga.url.toAbsoluteUrl(domain)
         val doc = webClient.httpGet(fullUrl).parseHtml()
 
-        val title = doc.selectFirst("h1")?.text() ?: manga.title
+        val title = doc.selectFirst("button[data-title]")?.attr("data-title")
+            ?: doc.selectFirst("h1")?.text()
+            ?: manga.title
         val cover = doc.selectFirst(".comic-cover img")?.src() ?: manga.coverUrl
 
-        val desc = doc.selectFirst(".comic-synopsis .synopsis-content")?.text() ?: ""
+        val synopsis = doc.selectFirst(".synopsis-content")?.text()?.trim()
 
-        val genreElements = doc.select(".comic-genres .genre-pill")
-        val tags = genreElements.mapNotNull { a ->
-            val genreName = a.text().trim()
-            if (genreName.isNotEmpty()) MangaTag(key = genreName, title = genreName, source = source)
-            else null
-        }.toSet()
+        val altTitles = doc.selectFirst("p.comic-alt-title")?.text()
+            ?.split(",")
+            ?.mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+            ?.toSet()
+            ?: emptySet()
 
-        val statusText = doc.selectFirst(".badge-status")?.text()
+        val description = buildString {
+            synopsis?.takeIf { it.isNotEmpty() }?.let { append(it) }
+            if (altTitles.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append("Judul alternatif:\n")
+                altTitles.forEach { append("- ").append(it).append('\n') }
+            }
+        }.trim().ifBlank { null }
+
+        val genres = doc.select(".comic-genres .genre-pill").mapNotNull { a ->
+            val name = a.text().trim()
+            if (name.isNotEmpty()) MangaTag(key = name, title = name, source = source) else null
+        }.toMutableSet()
+
+        doc.select(".meta-row").firstOrNull {
+            it.selectFirst(".meta-label")?.text()?.equals("Tipe", ignoreCase = true) == true
+        }?.selectFirst(".meta-value")?.text()?.trim()?.takeIf { it.isNotEmpty() }?.let { type ->
+            genres.add(MangaTag(key = type.lowercase(), title = type, source = source))
+        }
+
+        val statusText = doc.selectFirst(".comic-cover .badge-status")?.text()
+            ?: doc.selectFirst(".badge-status")?.text()
         val state = when (statusText?.lowercase()) {
             "ongoing" -> MangaState.ONGOING
             "tamat" -> MangaState.FINISHED
@@ -206,18 +247,21 @@ class CGBUM(context: MangaLoaderContext) :
         }
 
         val isAdult = doc.selectFirst(".badge-pornhwa") != null ||
-                tags.any { it.title.equals("adult", ignoreCase = true) }
+                genres.any { it.title.equals("adult", ignoreCase = true) }
         val contentRating = if (isAdult) ContentRating.ADULT else null
 
-        val authorRow = doc.select(".meta-row").firstOrNull { it.selectFirst(".meta-label")?.text() == "Author" }
-        val author = authorRow?.selectFirst(".meta-value")?.text()?.trim()?.takeIf { it.isNotBlank() && it != "-" }
+        val authorRow = doc.select(".meta-row").firstOrNull {
+            it.selectFirst(".meta-label")?.text() == "Author"
+        }
+        val author = authorRow?.selectFirst(".meta-value")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() && it != "-" }
         val authors = if (author != null) setOf(author) else emptySet()
 
-        val chapterLinks = doc.select(".chapter-grid a.ch-grid-item")
-        val chapters = chapterLinks.map { a ->
+        val chapters = doc.select(".chapter-grid a.ch-grid-item").map { a ->
             val href = a.attrAsRelativeUrl("href")
             val label = a.text().trim()
-            val number = label.extractChapterNumber()
+            val number = a.attr("data-chapter-sort").toFloatOrNull()
+                ?: label.extractChapterNumber()
             MangaChapter(
                 id = generateUid(href),
                 url = href,
@@ -235,8 +279,9 @@ class CGBUM(context: MangaLoaderContext) :
             title = title,
             publicUrl = fullUrl,
             coverUrl = cover,
-            description = desc,
-            tags = tags,
+            altTitles = altTitles,
+            description = description,
+            tags = genres,
             state = state,
             authors = authors,
             contentRating = contentRating,
@@ -245,62 +290,269 @@ class CGBUM(context: MangaLoaderContext) :
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val fullUrl = chapter.url.toAbsoluteUrl(domain)
-        val doc = webClient.httpGet(fullUrl).parseHtml()
+        val chapterUrl = chapter.url.toAbsoluteUrl(domain)
+        val doc = webClient.httpGet(chapterUrl).parseHtml()
 
-        val containers = doc.select(".page-container")
-        if (containers.isEmpty()) {
-            throw ParseException("No image containers found", fullUrl)
+        val readerAccess = extractReaderAccess(doc)
+            ?: throw ParseException("Reader access not found", chapterUrl)
+
+        val endpoint = resolveUrl(readerAccess.endpoint)
+
+        val headers = getRequestHeaders().newBuilder()
+            .set("Origin", "https://$domain")
+            .set("Referer", chapterUrl)
+            .set("X-Requested-With", "XMLHttpRequest")
+            .set("Accept", "application/json, text/plain, */*")
+            .set("Content-Type", "application/json; charset=utf-8")
+            .set("X-Reader-Access", "1")
+            .set("Sec-Fetch-Site", "same-origin")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Dest", "empty")
+            .build()
+
+        suspend fun access(token: String, ticket: String? = null, nonce: String? = null) =
+            postReaderAccess(endpoint, headers, sid, readerAccess.page, token, ticket, nonce)
+
+        var response = access(grant)
+        response.challenge?.let { challenge ->
+            response = access(
+                token = "",
+                ticket = challenge.ticket,
+                nonce = solveChallenge(challenge.seed, challenge.difficulty),
+            )
+        }
+        response.grant?.let { grant = it.token }
+
+        val images = resolveReaderImages(response, readerAccess.page, chapterUrl)
+
+        return images.mapIndexed { index, url ->
+            MangaPage(
+                id = generateUid("$chapterUrl#$index"),
+                url = url,
+                preview = null,
+                source = source,
+            )
+        }
+    }
+
+    private fun resolveReaderImages(
+        response: ReaderAccessResponse,
+        ticket: String,
+        chapterUrl: String,
+    ): List<String> {
+        val urls = when {
+            response.resources != null -> decodeResourceImages(response.resources, ticket)
+            response.images != null && response.layout != null ->
+                filterLayoutImages(response.images, response.layout)
+            else -> response.images
+        }
+        if (urls.isNullOrEmpty() || urls.any { !HTTP_URL_REGEX.containsMatchIn(it) }) {
+            throw ParseException("Failed to load images, please try again", chapterUrl)
+        }
+        return urls
+    }
+
+    private fun decodeResourceImages(value: String, ticket: String): List<String>? = runCatching {
+        if (!value.startsWith("2.") || !TICKET_SIGNATURE_REGEX.containsMatchIn(ticket)) return null
+        val signature = ticket.takeLast(64)
+        val key = ByteArray(32) { k -> signature.substring(k * 2, k * 2 + 2).toInt(16).toByte() }
+        val raw = value.substring(2).replace('-', '+').replace('_', '/')
+        val padded = raw + "=".repeat((4 - raw.length % 4) % 4)
+        val binary = context.decodeBase64(padded)
+        val decoded = ByteArray(binary.size) { i -> (binary[i].toInt() xor key[i % 32].toInt()).toByte() }
+
+        val packed = JSONArray(String(decoded, Charsets.ISO_8859_1))
+        if (packed.length() != 3 || packed.opt(2) != signature) return null
+        val prefixes = packed.optJSONArray(0) ?: return null
+        val entries = packed.optJSONArray(1) ?: return null
+        if (entries.length() == 0) return null
+
+        List(entries.length()) { i ->
+            val entry = entries.getJSONArray(i)
+            require(entry.length() == 2)
+            prefixes.getString(entry.getInt(0)) + entry.getString(1)
+        }
+    }.getOrNull()
+
+    private fun filterLayoutImages(urls: List<String>, layout: String): List<String>? {
+        if (!LAYOUT_V1_REGEX.matches(layout)) return null
+        val seed = layout.substring(2).toLong(16).toInt()
+        fun amount(x: Int) = when {
+            x < 1 -> 0
+            x <= 5 -> 1
+            x <= 20 -> 2
+            else -> 3 + (seed and 1)
         }
 
-        return containers.mapNotNull { container ->
-            val url = container.attr("data-url").takeIf { it.isNotBlank() }
-                ?: container.selectFirst("img")?.attr("src")?.takeIf { it.isNotBlank() }
-            if (url == null) return@mapNotNull null
-            MangaPage(id = generateUid(url), url = url, preview = null, source = source)
+        val k = (1..4).firstOrNull { d ->
+            val size = urls.size - d
+            size > 0 && amount(size) == d
+        } ?: return null
+        val n = urls.size - k
+
+        var state = if (seed != 0) seed else 0x9e3779b9.toInt()
+        fun step(): Long {
+            state = state xor (state shl 13)
+            state = state xor (state ushr 17)
+            state = state xor (state shl 5)
+            return state.toLong() and 0xFFFFFFFFL
         }
+
+        val span = n - 1
+        val gaps = HashSet<Int>(k)
+        for (i in 0 until k) {
+            val lo = 1 + (i * span) / k
+            val hi = ((i + 1) * span) / k
+            val pos = if (n == 1) 1 else lo + (step() % (hi - lo + 1)).toInt()
+            gaps.add(pos + i)
+        }
+        return urls.filterIndexed { index, _ -> index !in gaps }
+    }
+
+    private fun extractReaderAccess(doc: Document): ReaderAccess? {
+        val script = doc.selectFirst("script:containsData(__READER_ACCESS =)")?.data()
+            ?: return null
+        val match = READER_ACCESS_REGEX.find(script) ?: return null
+        return runCatching {
+            val json = JSONObject(match.groupValues[1])
+            ReaderAccess(
+                endpoint = json.getString("endpoint"),
+                page = json.getString("page"),
+            )
+        }.getOrNull()
+    }
+
+    private suspend fun postReaderAccess(
+        endpoint: String,
+        headers: Headers,
+        sid: String,
+        page: String,
+        token: String,
+        ticket: String? = null,
+        nonce: String? = null,
+    ): ReaderAccessResponse {
+        val body = JSONObject().apply {
+            put("sid", sid)
+            put("page", page)
+            put("token", token)
+            ticket?.let { put("ticket", it) }
+            nonce?.let { put("nonce", it) }
+        }.toString()
+
+        val request = Request.Builder()
+            .url(endpoint)
+            .headers(headers)
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        return withContext(Dispatchers.IO) {
+            context.httpClient.newCall(request).execute().use { resp ->
+                val bodyText = resp.body.string()
+                if (!resp.isSuccessful) {
+                    throw ParseException(
+                        "Reader access HTTP ${resp.code}: ${bodyText.take(200)}",
+                        endpoint,
+                    )
+                }
+                if (bodyText.isBlank()) {
+                    throw ParseException("Reader access returned empty body", endpoint)
+                }
+                val json = runCatching { JSONObject(bodyText) }.getOrElse {
+                    throw ParseException(
+                        "Reader access returned non-JSON: ${bodyText.take(200)}",
+                        endpoint,
+                    )
+                }
+                ReaderAccessResponse(
+                    images = json.optJSONArray("images")?.let { arr ->
+                        (0 until arr.length()).map { arr.getString(it) }
+                    },
+                    layout = if (json.has("layout") && !json.isNull("layout")) {
+                        json.optString("layout")
+                    } else {
+                        null
+                    },
+                    resources = if (json.has("resources") && !json.isNull("resources")) {
+                        json.optString("resources")
+                    } else {
+                        null
+                    },
+                    challenge = json.optJSONObject("challenge")?.let {
+                        Challenge(
+                            seed = it.getString("seed"),
+                            difficulty = it.getInt("difficulty"),
+                            ticket = it.getString("ticket"),
+                        )
+                    },
+                    grant = json.optJSONObject("grant")?.let {
+                        Grant(it.getString("token"))
+                    },
+                )
+            }
+        }
+    }
+
+    private suspend fun solveChallenge(seed: String, difficulty: Int): String =
+        withContext(Dispatchers.Default) {
+            generateSequence(0L) { it + 1 }
+                .first { nonce -> "$seed$nonce".sha256().leadingZeroBits() >= difficulty }
+                .toString()
+        }
+
+    private fun String.sha256(): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(toByteArray(Charsets.UTF_8))
+
+    private fun ByteArray.leadingZeroBits(): Int {
+        val index = indexOfFirst { it != 0.toByte() }
+        if (index == -1) return size * 8
+        return index * 8 + Integer.numberOfLeadingZeros(this[index].toInt() and 0xFF) - 24
+    }
+
+    private fun resolveUrl(path: String): String {
+        val base = "https://$domain/".toHttpUrl()
+        return base.resolve(path)?.toString() ?: "https://$domain$path"
     }
 
     override suspend fun getRelatedManga(seed: Manga): List<Manga> {
         val fullUrl = seed.url.toAbsoluteUrl(domain)
         val doc = webClient.httpGet(fullUrl).parseHtml()
 
-        val section = doc.selectFirst("section:has(.section-header h2:contains(Baca Juga))")
+        val section = doc.selectFirst("section[aria-label=\"Komik terkait\"]")
+            ?: doc.selectFirst("section:has(.section-header h2:contains(Baca Juga))")
             ?: return emptyList()
 
-        return section.select("article.comic-card").mapNotNull { card ->
-            parseMangaCard(card)
-        }
+        return section.select("article.comic-card").mapNotNull { parseMangaCard(it) }
     }
 
+    private data class ReaderAccess(
+        val endpoint: String,
+        val page: String,
+    )
+
+    private data class ReaderAccessResponse(
+        val images: List<String>? = null,
+        val layout: String? = null,
+        val resources: String? = null,
+        val challenge: Challenge? = null,
+        val grant: Grant? = null,
+    )
+
+    private data class Challenge(
+        val seed: String,
+        val difficulty: Int,
+        val ticket: String,
+    )
+
+    private data class Grant(val token: String)
+
     companion object {
-        private val GENRES = listOf(
-            "adaptation", "adult", "adultmature", "age gap", "ahegao", "aliens", "anal",
-            "animals", "anthology", "bdsm", "beasts", "big ass", "big breast", "big breasts",
-            "big penis", "bisexual", "blackmail", "bloody", "blowjob", "body swap", "bodyswap",
-            "bondage", "business suit", "cheating", "cheating infidelity", "childhood friends",
-            "collar", "college life", "comedy", "condom", "contest winning", "cooking", "crime",
-            "cunnilingus", "curse", "dark skin", "defloration", "delinquents", "demon girl",
-            "demons", "double penetration", "doujinshi", "drama", "dungeons", "ecchi", "elf",
-            "emperor s daughter", "exhibitionism", "fantasy", "femdom", "fetish", "ffm threesome",
-            "filming", "fingering", "footjob", "full color", "futanari", "game", "gender bender",
-            "genderswap", "ghost", "ghosts", "glasses", "gore", "group", "gyaru", "handjob",
-            "harem", "hentai", "historical", "horns", "huge breast", "humiliation",
-            "inverted nipples", "isekai", "josei", "josei w", "kemomimi", "lingerie", "lolicon",
-            "milf", "magic", "maid", "manhua", "manhwa", "martial arts", "masturbation",
-            "mature", "medical", "military", "mind break", "mind control", "mmf threesome",
-            "monster girls", "monsters", "music", "mystery", "ntr", "nakadashi", "netorare",
-            "non human", "obsessive male lead", "office workers", "omegaverse", "oneshot",
-            "paizuri", "police", "pregnant", "psychological", "rape", "regression",
-            "reincarnation", "revenge", "reverse harem", "romance", "royal family", "royalty",
-            "runaway", "school life", "sci fi", "seinen", "seinen m", "sex toys", "shoujo ai",
-            "shoujo g", "shounen ai", "shounen b", "showbiz", "slice of life", "small breast",
-            "smut", "space", "sports", "stocking", "story arc", "super power", "supernatural",
-            "survival", "thriller", "time travel", "tomboy", "tower climbing", "traditional games",
-            "tragedy", "transmigration", "twintails", "unusual pupils", "vampires", "video games",
-            "villainess", "violence", "virginity", "virtual reality", "webtoon", "wuxia",
-            "yakuzas", "yaoi bl", "yuri gl", "zombies", "action", "adventure", "boys", "girl",
-            "hairy", "horror", "manga", "rofan"
+        private val READER_ACCESS_REGEX = Regex(
+            """__READER_ACCESS\s*=\s*(\{.*?\});""",
+            RegexOption.DOT_MATCHES_ALL,
         )
+        private val TICKET_SIGNATURE_REGEX = Regex("""\.[a-f0-9]{64}$""")
+        private val LAYOUT_V1_REGEX = Regex("""^1\.[a-f0-9]{8}$""")
+        private val HTTP_URL_REGEX = Regex("""^https?://""", RegexOption.IGNORE_CASE)
+        private val JSON_MEDIA_TYPE = "application/json".toMediaType()
     }
 }
