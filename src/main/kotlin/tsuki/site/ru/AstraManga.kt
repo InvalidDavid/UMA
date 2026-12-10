@@ -126,7 +126,7 @@ internal class AstraManga(context: MangaLoaderContext) :
                     addQueryParameter("types", it.joinToString(","))
                 }
 
-                // Genres and tags are separate id spaces in the API; tag keys carry TAG_PREFIX.
+                // tag keys carry TAG_PREFIX
                 val (includeTags, includeGenres) = filter.tags.map { it.key }.partition { it.startsWith(TAG_PREFIX) }
                 val (excludeTags, excludeGenres) = filter.tagsExclude.map { it.key }.partition { it.startsWith(TAG_PREFIX) }
                 includeGenres.takeIf { it.isNotEmpty() }
@@ -168,7 +168,7 @@ internal class AstraManga(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        // manga.url is the bare slug; a manga opened from a link arrives as "/manga/<slug>".
+        // links arrive as /manga/<slug>
         val slug = manga.url.trimEnd('/').substringAfterLast('/')
         val titleUrl = "$apiUrl/titles/$slug"
         val json = webClient.httpGet(titleUrl).parseJson()
