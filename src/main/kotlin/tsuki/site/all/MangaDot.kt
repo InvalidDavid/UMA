@@ -172,11 +172,30 @@ internal class MangaDot(context: MangaLoaderContext) :
         SortOrder.ADDED,
     )
 
-    private val availableTags = GENRES.map { MangaTag(it, it, source) }.toSet()
+    @Volatile
+    private var cachedGenres: Set<String>? = null
+
+    // The site's search page carries its current genre list (data.allGenres). Names outside it
+    // (e.g. "Gourmet") are tags in the API and are filtered with tags / excludeTags instead.
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun getGenres(): Set<String> {
+        cachedGenres?.let { return it }
+        val live = runCatching {
+            val route = fetchRscRoute("$baseUrl/search.data?_routes=pages/SearchPage", "pages/SearchPage")
+            (route.asMap("data")?.get("allGenres") as? List<*>)
+                ?.filterIsInstance<String>()
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+        }.getOrNull()
+        val genres = live?.takeIf { it.isNotEmpty() } ?: GENRES
+        cachedGenres = genres
+        return genres
+    }
 
     override suspend fun getFilterOptions(): MangaListFilterOptions {
         return MangaListFilterOptions(
-            availableTags = availableTags,
+            availableTags = getGenres().mapTo(LinkedHashSet()) { MangaTag(it, it, source) },
             availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED, MangaState.PAUSED),
             availableContentTypes = EnumSet.of(
                 ContentType.MANGA,
@@ -244,7 +263,8 @@ internal class MangaDot(context: MangaLoaderContext) :
                 SortOrder.ALPHABETICAL -> "alphabetical" to "asc"
                 SortOrder.POPULARITY -> "views" to "desc"
                 SortOrder.RATING -> "rating" to "desc"
-                SortOrder.RELEVANCE -> "tracked" to "desc"
+                // The site ranks text searches by "relevance" (its default whenever a search is set).
+                SortOrder.RELEVANCE -> "relevance" to "desc"
                 SortOrder.ADDED -> "chapters" to "desc"
                 else -> "latest" to "desc"
             }
@@ -267,8 +287,14 @@ internal class MangaDot(context: MangaLoaderContext) :
             filter.demographics.forEach { demographic ->
                 addQueryParameter("genres", demographic.name.lowercase().replaceFirstChar { it.uppercase() })
             }
-            filter.tags.forEach { addQueryParameter("genres", it.key) }
-            filter.tagsExclude.forEach { addQueryParameter("excludeGenres", it.key) }
+            filter.tags.forEach {
+                if (it.key.startsWith(TAG_PREFIX)) addQueryParameter("tags", it.key.removePrefix(TAG_PREFIX))
+                else addQueryParameter("genres", it.key)
+            }
+            filter.tagsExclude.forEach {
+                if (it.key.startsWith(TAG_PREFIX)) addQueryParameter("excludeTags", it.key.removePrefix(TAG_PREFIX))
+                else addQueryParameter("excludeGenres", it.key)
+            }
         }.build().toString()
 
         val json = webClient.httpGet(url).parseJson()
@@ -311,11 +337,14 @@ internal class MangaDot(context: MangaLoaderContext) :
         "pt" if locale.country == "BR" -> "pt-br"
         "es" if locale.country == "419" -> "es-la"
         "zh" if locale.country == "Hant" -> "zh-hk"
+        "in" -> "id" // Java reports Locale("id") (Indonesian) under its legacy code "in"
         else -> locale.language
     }
 
     override suspend fun getDetails(manga: Manga): Manga = coroutineScope {
-        val url = "$baseUrl/manga/${manga.url}.data?_routes=pages/MangaDetailPage"
+        // manga.url is the numeric id; a manga opened from a link arrives as "/manga/<id>".
+        val mangaId = manga.url.trimEnd('/').substringAfterLast('/')
+        val url = "$baseUrl/manga/$mangaId.data?_routes=pages/MangaDetailPage"
         val routeValue = fetchRscRoute(url, "pages/MangaDetailPage")
 
         val mangaInfo = routeValue
@@ -367,8 +396,14 @@ internal class MangaDot(context: MangaLoaderContext) :
             else -> null
         }
 
-        val tagSet = genres.mapTo(LinkedHashSet(genres.size)) {
-            MangaTag(key = it, title = it, source = source)
+        val knownGenres = getGenres()
+        val tagSet = genres.mapTo(LinkedHashSet(genres.size)) { name ->
+            val genre = knownGenres.firstOrNull { it.equals(name, ignoreCase = true) }
+            if (genre != null) {
+                MangaTag(key = genre, title = genre, source = source)
+            } else {
+                MangaTag(key = TAG_PREFIX + name, title = name.replaceFirstChar { it.uppercase() }, source = source)
+            }
         }
         when (origin) {
             "JP" -> tagSet.add(MangaTag("Manga", "Manga", source))
@@ -380,7 +415,7 @@ internal class MangaDot(context: MangaLoaderContext) :
         val rating = if (rawRating >= 0.0) (rawRating / 10.0).toFloat() else RATING_UNKNOWN
 
         val chapterLang = selectedLanguage ?: "en"
-        val chaptersDeferred = async { fetchChaptersAndVolumes(manga.url, chapterLang) }
+        val chaptersDeferred = async { fetchChaptersAndVolumes(mangaId, chapterLang) }
 
         manga.copy(
             title = title,
@@ -435,7 +470,7 @@ internal class MangaDot(context: MangaLoaderContext) :
             val mapByNum = teamChapters.associateBy { it.optDouble("chapter_number", 0.0).toFloat() }
             for (num in allNumbers) {
                 val chapter = mapByNum[num] ?: continue
-                val chId = chapter.getString("id")
+                val chId = chapter.get("id").toString() // the API sends a number
                 val src = chapter.optString("source", "user")
                 val name = chapter.optString("chapter_title", "").nullIfEmpty()
                 val date = chapter.optString("date_added", "").nullIfEmpty()
@@ -504,7 +539,7 @@ internal class MangaDot(context: MangaLoaderContext) :
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         val chapterData = JSONObject(chapter.url)
-        val chapterId = chapterData.getString("id")
+        val chapterId = chapterData.get("id").toString() // volumes store it as a number
         val src = chapterData.optString("source", "user")
         val segment = if (src == "user") "uploads" else "chapters"
         val response = webClient.httpGet("$baseUrl/api/$segment/$chapterId/images").parseJson()
@@ -524,7 +559,7 @@ internal class MangaDot(context: MangaLoaderContext) :
 
     @Suppress("UNCHECKED_CAST")
     override suspend fun getRelatedManga(seed: Manga): List<Manga> {
-        val url = "$baseUrl/manga/${seed.url}.data?_routes=pages/MangaDetailPage"
+        val url = "$baseUrl/manga/${seed.url.trimEnd('/').substringAfterLast('/')}.data?_routes=pages/MangaDetailPage"
         val routeValue = fetchRscRoute(url, "pages/MangaDetailPage")
 
         val dataMap = routeValue.asMap("data")
@@ -556,28 +591,27 @@ internal class MangaDot(context: MangaLoaderContext) :
     private fun String?.nullIfEmpty(): String? = if (this.isNullOrEmpty()) null else this
 
     companion object {
+        private const val TAG_PREFIX = "tag:"
+
+        // Fallback when the live list cannot be loaded: a snapshot of the site's allGenres.
         private val GENRES = setOf(
-            "Action", "Adventure", "Comedy", "Drama", "Fantasy",
-            "Historical", "Horror", "Mecha", "Mystery", "Psychological",
-            "Romance", "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller", "Tragedy",
-            "Cooking", "Demons", "Ecchi", "Harem", "Isekai", "Magic", "Martial Arts",
-            "Medical", "Military", "Music", "School Life", "Webtoon",
-            "Academy", "Acting", "Adult", "Aliens", "Animals", "Anthology", "Apocalypse",
-            "Avant Garde", "Award Winning", "BDSM", "Boys Love", "Bully", "Business",
-            "Child Abuse", "Child Neglect", "Comic", "Crime", "crossdressing", "Crossdressing",
-            "Cultivation", "Delinquents", "Difficult Childhood", "dojinshi", "Doujinshi",
-            "Erotica", "Female Protagonist", "Femdom", "Fight", "futanari on male", "futunari",
-            "Gender Bender", "Genderswap", "Ghosts", "Girls Love", "Gore", "Gourmet",
-            "Gyaru", "Hentai", "Hunters", "Idol", "Incest", "Loli", "Lolicon", "Mafia",
-            "Magical Girls", "Mahou Shoujo", "Manga", "Manhua", "Manhwa", "Mature",
-            "Medieval Area", "Monster Girls", "Monsters", "Ninja", "Nobility",
-            "Office Romance", "Office Worker", "Office Workers", "One Shot", "Otome",
-            "Overpowered", "Philosophical", "playboy", "Police", "Post-Apocalyptic",
-            "Reincarnation", "Revenge", "Reverse Harem", "Royalty", "Samurai", "School",
-            "Seinin", "Shota", "Shotacon", "Shoujo Ai", "Shounen Ai", "Smut", "Superhero",
-            "Survival", "Suspense", "System", "Time Travel", "Traditional Games", "uncensored",
-            "Vampires", "Video Games", "Villainess", "Virtual Reality", "War", "Workplace",
-            "Wuxia", "Yaoi", "Yuri", "Zombies"
+            "Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi",
+            "Slice of Life", "Sports", "Supernatural", "Thriller", "Isekai", "Martial Arts",
+            "Psychological", "Shounen", "Shoujo", "Seinen", "Josei", "Mecha", "Historical", "School Life",
+            "Harem", "Ecchi", "Music", "Cooking", "Medical", "Crime", "Tragedy", "Academy", "Acting",
+            "Adult", "Aliens", "Animals", "Anthology", "Avant Garde", "Award Winning", "BDSM", "Boys Love",
+            "Bully", "Business", "Child Abuse", "Child Neglect", "Comic", "Crossdressing", "Cultivation",
+            "Delinquents", "Demons", "Difficult Childhood", "Doujinshi", "Erotica", "Female Protagonist",
+            "Femdom", "Futanari", "Gender Bender", "Genderswap", "Ghosts", "Girls Love", "Gore", "Gyaru",
+            "Hentai", "Hunters", "Idol", "Incest", "Loli", "Lolicon", "Mafia", "Magic", "Mahou Shoujo",
+            "Manga", "Manhua", "Manhwa", "Mature", "Medieval Era", "MILF", "Military", "Monster Girls",
+            "Monsters", "Murim", "Myth", "Necromancer", "Ninja", "Nobility", "Office Romance",
+            "Office Worker", "One Shot", "Otome", "Overpowered", "Philosophical", "Playboy", "Police",
+            "Politics", "Post-Apocalyptic", "Regression", "Reincarnation", "Revenge", "Reverse Harem",
+            "Royalty", "Samurai", "Shota", "Shotacon", "Shoujo Ai", "Shounen Ai", "Smut", "Superhero",
+            "Survival", "System", "Time Travel", "Traditional Games", "Uncensored", "Vampires",
+            "Video Games", "Villainess", "Virtual Reality", "War", "Webtoon", "Wuxia", "Yaoi", "Yuri",
+            "Zombies"
         )
 
         private const val NSFW_PLACEHOLDER = "https://fakeimg.cnbattle.com/400x600/?text=NSFW"
