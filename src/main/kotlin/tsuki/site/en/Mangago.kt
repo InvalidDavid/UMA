@@ -211,7 +211,11 @@ internal class MangagoParser(context: MangaLoaderContext) :
         val infoBlock = doc.requireElementById("information")
 
         val rawTitle = doc.selectFirstOrThrow(".w-title h1").text()
-        val title = if (removeTitleVersion) rawTitle.replace(TITLE_REGEX, "").trim() else rawTitle
+        val title = rawTitle
+            .let { if (removeTitleVersion) it.replace(TITLE_REGEX, "") else it }
+            .replace(PAREN_TAG_REGEX, "")
+            .trim()
+            .ifEmpty { rawTitle }
         val thumbnail = infoBlock.selectFirstOrThrow("img").absUrl("src")
 
         val description = infoBlock.selectFirst(".manga_summary")?.let { summary ->
@@ -703,5 +707,6 @@ internal class MangagoParser(context: MangaLoaderContext) :
             """^(?:\s*(?:\([^()]*\)|\{[^{}]*\}|\[(?:(?!]).)*]|«[^»]*»|〘[^〙]*〙|「[^」]*」|『[^』]*』|≪[^≫]*≫|﹛[^﹜]*﹜|〖[^〖〗]*〗|𖤍.+?𖤍|《[^》]*》|⌜.+?⌝|⟨[^⟩]*⟩)\s*)+|(?:\s*(?:\([^()]*\)|\{[^{}]*\}|\[(?:(?!]).)*]|«[^»]*»|〘[^〙]*〙|「[^」]*」|『[^』]*』|≪[^≫]*≫|﹛[^﹜]*﹜|〖[^〖〗]*〗|𖤍.+?𖤍|《[^》]*》|⌜.+?⌝|⟨[^⟩]*⟩|/\s*Official)\s*)+$""",
             RegexOption.IGNORE_CASE,
         )
+        private val PAREN_TAG_REGEX = Regex("""\s*\([^()]*\)""")
     }
 }

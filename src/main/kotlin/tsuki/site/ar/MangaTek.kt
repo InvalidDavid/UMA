@@ -4,6 +4,7 @@ import tsuki.MangaLoaderContext
 import tsuki.MangaSourceParser
 import tsuki.config.ConfigKey
 import tsuki.core.PagedMangaParser
+import tsuki.exception.ParseException
 
 import tsuki.model.Manga
 import tsuki.model.MangaChapter
@@ -23,6 +24,7 @@ import tsuki.util.decrypt.Bytes.readUShortBigEndian
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
 import tsuki.util.parseJson
+import tsuki.util.runCatchingCancellable
 import tsuki.util.json.isNullOrEmpty
 
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -32,16 +34,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.util.EnumSet
 import java.util.Locale
 
-import tsuki.Broken
-@Broken("chapter images, not sure if it still astro")
 @MangaSourceParser("MANGATEK", "MangaTek", "ar")
 internal class MangaTek(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.MANGATEK, 20) {
@@ -50,6 +52,19 @@ internal class MangaTek(context: MangaLoaderContext) :
 
     private val baseUrl get() = "https://$domain"
     private val apiBaseUrl get() = "https://api.$domain"
+
+    private val apiClient by lazy {
+        context.httpClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                if (req.header("Content-Encoding") != null) {
+                    chain.proceed(req.newBuilder().removeHeader("Content-Encoding").build())
+                } else {
+                    chain.proceed(req)
+                }
+            }
+            .build()
+    }
 
     @Volatile
     private var tagsCache: Set<MangaTag> = emptySet()
@@ -85,11 +100,11 @@ internal class MangaTek(context: MangaLoaderContext) :
         )
     }
 
-    private suspend fun fetchTags(): Set<MangaTag> = runCatching {
+    private suspend fun fetchTags(): Set<MangaTag> = runCatchingCancellable {
         val json = webClient
             .httpGet("$apiBaseUrl/api/tags?limit=500", getRequestHeaders())
             .parseJson()
-        val data = json.optJSONArray("data") ?: return@runCatching emptySet()
+        val data = json.optJSONArray("data") ?: return@runCatchingCancellable emptySet()
         buildSet {
             for (i in 0 until data.length()) {
                 val tag = data.optJSONObject(i) ?: continue
@@ -153,7 +168,7 @@ internal class MangaTek(context: MangaLoaderContext) :
 
     override suspend fun getDetails(manga: Manga): Manga {
         val fullUrl = "$baseUrl${manga.url}"
-        val doc = runCatching { webClient.httpGet(fullUrl, getRequestHeaders()).parseHtml() }
+        val doc = runCatchingCancellable { webClient.httpGet(fullUrl, getRequestHeaders()).parseHtml() }
             .getOrNull() ?: return manga
 
         val wrapper = extractAstroProp(doc, "manga") ?: return manga
@@ -228,30 +243,32 @@ internal class MangaTek(context: MangaLoaderContext) :
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val doc = runCatching {
-            webClient.httpGet("$baseUrl${chapter.url}", getRequestHeaders()).parseHtml()
-        }.getOrNull() ?: return emptyList()
+        val chapterUrl = "$baseUrl${chapter.url}"
+        val doc = webClient.httpGet(chapterUrl, getRequestHeaders()).parseHtml()
+        val props = extractAstroProp(doc, "imageUrls")
+            ?: throw ParseException("Unable to find chapter props", chapterUrl)
 
-        val props = extractAstroProp(doc, "imageUrls") ?: return emptyList()
-        
         val chapterId = props.optLong("chapterId", -1L).takeIf { it > 0 }
-        val unlockToken = props.optString("unlockToken").takeIf { it.isNotBlank() }
-        val mangaSlug = props.optString("mangaSlug").takeIf { it.isNotBlank() }
-        val chapterNumber = props.optString("chapterNumber").takeIf { it.isNotBlank() }
+        val unlockToken = props.optNonNullString("unlockToken")
+        val mangaSlug = props.optNonNullString("mangaSlug")
+        val chapterRef = props.optNonNullString("chapterRef") ?: props.optNonNullString("chapterNumber")
 
-        val imageUrls: List<String> =
-            if (chapterId != null && unlockToken != null && mangaSlug != null && chapterNumber != null) {
-                fetchAllPages(chapterId, mangaSlug, chapterNumber, unlockToken)
-                    ?: extractImagesFromProps(props)
-            } else {
-                extractImagesFromProps(props)
+        val embedded = parseReaderImages(props.optJSONArray("imageUrls"))
+        val images = if (embedded.any { it.pending } || embedded.isEmpty()) {
+            if (chapterId == null || unlockToken == null || mangaSlug == null || chapterRef == null) {
+                throw ParseException("Missing reader unlock parameters", chapterUrl)
             }
+            fetchAllPages(chapterId, mangaSlug, chapterRef, unlockToken, chapterUrl)
+        } else {
+            embedded
+        }
+        val imageUrls = images.filterNot { it.isTrap }.mapNotNull { it.url.takeIf(String::isNotBlank) }
         if (imageUrls.isEmpty()) return emptyList()
 
         // Overlay handling (only present for `textMode == "overlay"` chapters)
-        val overlayBlob = props.optString("overlayBlob").takeIf { it.isNotBlank() }
+        val overlayBlob = props.optNonNullString("overlayBlob")
         val overlayPageOffset = props.optInt("overlayPageOffset", -1).takeIf { it >= 0 }
-        val textMode = props.optString("textMode").takeIf { it.isNotBlank() }
+        val textMode = props.optNonNullString("textMode")
 
         val overlayData: JSONObject? = when {
             overlayBlob != null -> jsonOrNull { OverlayCrypto.decryptHexBlob(overlayBlob) }
@@ -295,12 +312,13 @@ internal class MangaTek(context: MangaLoaderContext) :
         }
     }
 
-    private fun fetchAllPages(
+    private suspend fun fetchAllPages(
         chapterId: Long,
         mangaSlug: String,
         chapterNumber: String,
         token: String,
-    ): List<String>? = runCatching {
+        chapterUrl: String,
+    ): List<ReaderImage> {
         val proof = OverlayCrypto.proof(UNLOCK_PROOF_SALT, token, chapterId)
         val body = JSONObject().apply {
             put("chapterId", chapterId)
@@ -309,45 +327,67 @@ internal class MangaTek(context: MangaLoaderContext) :
             put("token", token)
             put("proof", proof)
         }
-        val fingerprint = Bytes.toHex(Bytes.sha256(DEVICE_STRING.toByteArray(Charsets.UTF_8)))
-        val req = Request.Builder()
-            .url("$apiBaseUrl/api/reader/pages")
-            .headers(getRequestHeaders())
-            .header("x-device", DEVICE_STRING)
-            .header("x-fp", fingerprint)
-            .header("x-app-source", "mangatek")
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
+        val headers = getRequestHeaders().newBuilder()
+            .removeAll("Content-Encoding")
+            .set("Accept", "*/*")
+            .set("Content-Type", "application/json; charset=utf-8")
+            .set("x-device", DEVICE_STRING)
+            .set("x-fp", FINGERPRINT_HASH)
+            .set("Sec-Fetch-Site", "same-site")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Dest", "empty")
             .build()
-        context.httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@runCatching null
-            val text = resp.body?.string() ?: return@runCatching null
-            val json = JSONObject(text)
-            if (!json.optBoolean("success", false)) return@runCatching null
-            val arr = json.optJSONArray("data") ?: return@runCatching null
-            val urls = ArrayList<String>(arr.length())
-            for (i in 0 until arr.length()) {
-                arr.optString(i).takeIf { it.isNotBlank() }?.let(urls::add)
-            }
-            urls.takeIf { it.isNotEmpty() }
-        }
-    }.getOrNull()
-    
-    
-    private fun extractImagesFromProps(props: JSONObject): List<String> {
-        val urls = mutableListOf<String>()
-        props.optJSONArray("imageUrls")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val element = arr.opt(i)
-                val url = when (element) {
-                    is String -> element
-                    is JSONObject -> element.optString("url")
-                    else -> null
+
+        val request = Request.Builder()
+            .url("$apiBaseUrl/api/reader/pages")
+            .headers(headers)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        val json = withContext(Dispatchers.IO) {
+            apiClient.newCall(request).execute().use { resp ->
+                val text = resp.body.string()
+                if (!resp.isSuccessful) {
+                    throw ParseException("Reader pages HTTP ${resp.code}: ${text.take(200)}", chapterUrl)
                 }
-                url?.takeIf { it.isNotBlank() }?.let(urls::add)
+                JSONObject(text)
             }
         }
-        return urls
+        if (!json.optBoolean("success", false)) {
+            val msg = json.optNonNullString("error") ?: json.optNonNullString("message") ?: "success=false"
+            throw ParseException("Failed to fetch chapter pages: $msg", chapterUrl)
+        }
+        return parseReaderImages(json.optJSONArray("data"))
     }
+
+    private fun parseReaderImages(arr: JSONArray?): List<ReaderImage> {
+        if (arr == null) return emptyList()
+        val result = ArrayList<ReaderImage>(arr.length())
+        for (i in 0 until arr.length()) {
+            when (val element = arr.opt(i)) {
+                is String -> if (element.isNotBlank()) result.add(ReaderImage(url = element))
+                is JSONObject -> result.add(
+                    ReaderImage(
+                        url = element.optNonNullString("url").orEmpty(),
+                        isTrap = element.optBoolean("isTrap", false),
+                        pending = element.optBoolean("pending", false),
+                    ),
+                )
+            }
+        }
+        return result
+    }
+
+    private fun JSONObject.optNonNullString(name: String): String? {
+        if (!has(name) || isNull(name)) return null
+        return optString(name).takeIf { it.isNotBlank() }
+    }
+
+    private data class ReaderImage(
+        val url: String,
+        val isTrap: Boolean = false,
+        val pending: Boolean = false,
+    )
 
 
     private suspend fun unlockOverlay(chapterId: Long, unlockToken: String): JSONObject? {
@@ -385,15 +425,26 @@ internal class MangaTek(context: MangaLoaderContext) :
         }
     }
 
-    private fun postUnlock(body: JSONObject): JSONObject = runCatching {
-        val req = Request.Builder()
-            .url(UNLOCK_API_URL)
-            .headers(getRequestHeaders())
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
+    private suspend fun postUnlock(body: JSONObject): JSONObject = runCatchingCancellable {
+        val headers = getRequestHeaders().newBuilder()
+            .removeAll("Content-Encoding")
+            .set("Accept", "*/*")
+            .set("Content-Type", "application/json; charset=utf-8")
+            .set("x-device", DEVICE_STRING)
+            .set("x-fp", FINGERPRINT_HASH)
+            .set("Sec-Fetch-Site", "same-site")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Dest", "empty")
             .build()
-        context.httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@runCatching JSONObject()
-            JSONObject(resp.body?.string() ?: "")
+        val request = Request.Builder()
+            .url(UNLOCK_API_URL)
+            .headers(headers)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        withContext(Dispatchers.IO) {
+            apiClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) JSONObject() else JSONObject(resp.body.string())
+            }
         }
     }.getOrDefault(JSONObject())
 
@@ -430,7 +481,7 @@ internal class MangaTek(context: MangaLoaderContext) :
     }
 
     private fun isPrimitive(v: Any?): Boolean = v is String || v is Number || v is Boolean
-    
+
     private object OverlayCrypto {
 
         private const val KEY = "ff453871399fe268588a0936b45376022d85ed0fd1292001d5102f6a30291dc1"
@@ -502,9 +553,13 @@ internal class MangaTek(context: MangaLoaderContext) :
     }
 
     private companion object {
-        private const val READER_SEED = "000000000000000000000000000000000000000000000000"
-        private const val UNLOCK_PROOF_SALT = "80c55d2d1f1432551b82f5304b60e1aced87f823a6ed309d"
+        private const val READER_SEED = "ea0d09bb0bde31a57c939aed091229cff0fbf60814923d11"
+        private const val UNLOCK_PROOF_SALT = "02cad181c18514f5163a6a86e59c793ff9cb3403d6cd8b80"
         private const val UNLOCK_API_URL = "https://api.mangatek.com/api/reader/unlock"
-        private const val DEVICE_STRING = "Android | 1080x1920x24 | UTC | cores:8 | mem:undefined | touch:1 | dpr:2.75"
+        private const val DEVICE_STRING = "Linux armv8l | 412x915x24 | UTC | cores:8 | mem:8 | touch:5 | dpr:2.75"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val FINGERPRINT_HASH by lazy {
+            Bytes.toHex(Bytes.sha256(DEVICE_STRING.toByteArray(Charsets.UTF_8)))
+        }
     }
 }

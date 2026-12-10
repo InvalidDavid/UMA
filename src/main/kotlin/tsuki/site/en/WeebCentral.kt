@@ -5,6 +5,7 @@ import tsuki.MangaParserAuthProvider
 import tsuki.MangaSourceParser
 import tsuki.config.ConfigKey
 import tsuki.core.AbstractMangaParser
+import tsuki.network.OkHttpWebClient
 
 import tsuki.model.ContentRating
 import tsuki.model.ContentType
@@ -31,7 +32,9 @@ import tsuki.util.nullIfEmpty
 import tsuki.util.parseHtml
 import tsuki.util.parseSafe
 import tsuki.util.selectFirstOrThrow
+import tsuki.util.rateLimit
 
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import okhttp3.HttpUrl
@@ -50,6 +53,15 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
 
     override val authUrl: String
         get() = "https://$domain"
+
+    override val webClient by lazy {
+        OkHttpWebClient(
+            context.httpClient.newBuilder()
+                .rateLimit(1, 2.seconds)
+                .build(),
+            source,
+        )
+    }
 
     override suspend fun isAuthorized(): Boolean =
         context.cookieJar.getCookies(domain).any { it.name == "access_token" }

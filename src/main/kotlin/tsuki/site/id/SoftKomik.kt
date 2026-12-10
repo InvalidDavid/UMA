@@ -25,8 +25,8 @@ import tsuki.util.parseHtml
 import tsuki.util.parseJson
 import tsuki.util.toAbsoluteUrl
 import tsuki.util.urlEncoded
+import tsuki.util.CryptoAES
 
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
@@ -53,12 +53,14 @@ internal class Softkomik(context: MangaLoaderContext) :
 
     override suspend fun getUsername(): String = ""
 
-    override val configKeyDomain = ConfigKey.Domain("softkomik.co")
+    override val configKeyDomain = ConfigKey.Domain("softkomik.app", "softkomik.online")
 
-    private val apiUrl = "https://api.softkomik.org"
+    private val crypto = CryptoAES(context)
+    private val pagePropsKey = "nYTInq9MwR4pWa8yeXtu/2iO3t9nGP65WHpWEvqpEdU="
+
+    private val apiUrl = "https://v2.softkomik.org"
     private val coverUrl = "https://cover.softdevices.my.id/softkomik-cover"
 
-    // Inlined in the site's chapter chunk as `String("...").trim()` and appended to every image URL.
     private val imageIdParam = "T4Kmwztku"
     private val trapImagePath = "/baca-image.jpeg"
 
@@ -88,7 +90,6 @@ internal class Softkomik(context: MangaLoaderContext) :
 
     private val customClient: OkHttpClient by lazy {
         context.httpClient.newBuilder()
-            .addInterceptor(::apiAuthInterceptor)
             .addInterceptor(::imageInterceptor)
             .build()
     }
@@ -144,7 +145,6 @@ internal class Softkomik(context: MangaLoaderContext) :
                 .add("X-Requested-With", "XMLHttpRequest")
                 .build()
 
-            // Initialize cookies if missing (some endpoints require zEm9be / AhyyL cookies)
             val hasCookies = context.cookieJar.getCookies(domain)
                 .any { it.name == "zEm9be" || it.name == "AhyyL" }
             if (!hasCookies) {
@@ -182,10 +182,6 @@ internal class Softkomik(context: MangaLoaderContext) :
         }
     }
 
-    private fun getSessionBlocking(route: SessionRoute): SessionDto = runBlocking {
-        getSessionAsync(route)
-    }
-
     private fun getBearerTokenFromCookie(): String? {
         val cookies = context.cookieJar.getCookies(domain)
         val tokkey = cookies.firstOrNull { it.name == "tokkey" }?.value ?: return null
@@ -195,30 +191,6 @@ internal class Softkomik(context: MangaLoaderContext) :
 
     private fun String.cleanB64(): String =
         substringBefore('=').let { it + "=".repeat((4 - (it.length % 4)) % 4) }
-
-    private fun apiAuthInterceptor(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        if (!request.url.toString().startsWith(apiUrl)) {
-            return chain.proceed(request)
-        }
-        val route = resolveSessionRoute(request.url)
-        val session = getSessionBlocking(route)
-        val newRequest = request.newBuilder()
-            .apply {
-                if (session.sign.isNotEmpty()) {
-                    header("X-Token", session.token.cleanB64())
-                    header("X-Sign", session.sign.take(64))
-                } else {
-                    header("Authorization", "Bearer ${session.token}")
-                }
-                session.contentAccess?.let {
-                    header("X-Content-Token", it.token)
-                    header("X-Content-Sign", it.sign)
-                }
-            }
-            .build()
-        return chain.proceed(newRequest)
-    }
 
     private fun imageInterceptor(chain: Interceptor.Chain): Response {
         val request = chain.request()
@@ -238,7 +210,6 @@ internal class Softkomik(context: MangaLoaderContext) :
             null
         }
 
-        // Trap image detection: site returns a placeholder when the chapter is blocked
         if (response?.isSuccessful == true && !response.isTrapImage()) return response
 
         val currentHost = cdnUrls.firstOrNull { request.url.toString().startsWith(it) }
@@ -317,7 +288,7 @@ internal class Softkomik(context: MangaLoaderContext) :
 
     private suspend fun fetchGenres(): Set<MangaTag> {
         val doc = webClient.httpGet("https://$domain/komik/library", pageHeaders()).parseHtml()
-        val pageProps = extractNextJs(doc) ?: return emptySet()
+        val pageProps = extractPageProps(doc) ?: return emptySet()
         val arr = pageProps.optJSONArray("genre") ?: return emptySet()
         return LinkedHashSet<MangaTag>(arr.length()).apply {
             for (i in 0 until arr.length()) {
@@ -345,17 +316,26 @@ internal class Softkomik(context: MangaLoaderContext) :
             }
         }
         val doc = webClient.httpGet(url, pageHeaders()).parseHtml()
-        val pageProps = extractNextJs(doc) ?: return emptyList()
+        val pageProps = extractPageProps(doc) ?: return emptyList()
         val libData = pageProps.optJSONObject("libData") ?: pageProps
         val dataArray = libData.optJSONArray("data") ?: return emptyList()
         return parseListData(dataArray)
     }
 
     private suspend fun searchByQuery(query: String, page: Int): List<Manga> {
-        val urlPath = "$apiUrl/komik?name=${query.urlEncoded()}&search=true&limit=24&page=$page"
-        val session = getSessionAsync(resolveSessionRoute(urlPath.toHttpUrl()))
-        val headers = apiHeaders(session)
-        val json = webClient.httpGet(urlPath, headers).parseJson()
+        if (page > 1) return emptyList()
+        val q = query.trim().take(100)
+        if (q.isEmpty()) return emptyList()
+
+        val url = "https://$domain/api/content/search".toHttpUrl().newBuilder()
+            .addQueryParameter("name", q)
+            .build()
+        val headers = Headers.Builder()
+            .add("Accept", "application/json")
+            .add("X-Requested-With", "XMLHttpRequest")
+            .add("Referer", "https://$domain/")
+            .build()
+        val json = webClient.httpGet(url.toString(), headers).parseJson()
         val dataArray = json.optJSONArray("data") ?: return emptyList()
         return parseListData(dataArray)
     }
@@ -389,7 +369,7 @@ internal class Softkomik(context: MangaLoaderContext) :
 
     override suspend fun getDetails(manga: Manga): Manga {
         val doc = webClient.httpGet(manga.publicUrl, pageHeaders()).parseHtml()
-        val pageProps = extractNextJs(doc)
+        val pageProps = extractPageProps(doc)
         val detail = pageProps?.optJSONObject("data")
 
         val title = detail?.optString("title")?.takeIf { it.isNotBlank() } ?: manga.title
@@ -472,9 +452,8 @@ internal class Softkomik(context: MangaLoaderContext) :
         val chapterNum = segments.getOrNull(2) ?: return emptyList()
 
         val doc = webClient.httpGet(cleanUrl.toAbsoluteUrl(domain), pageHeaders()).parseHtml()
-        val pageProps = extractNextJs(doc) ?: return emptyList()
+        val pageProps = extractPageProps(doc) ?: return emptyList()
 
-        // Fields are at the top level of pageProps (not nested under "data")
         val chapterData = pageProps.optJSONObject("data")?.optJSONObject("data")
             ?: pageProps.optJSONObject("data")
             ?: pageProps
@@ -532,10 +511,16 @@ internal class Softkomik(context: MangaLoaderContext) :
         return json.optJSONArray("imageSrc") ?: JSONArray()
     }
 
-    private fun extractNextJs(doc: org.jsoup.nodes.Document): JSONObject? {
+    private fun extractPageProps(doc: org.jsoup.nodes.Document): JSONObject? {
         val raw = doc.selectFirst("script#__NEXT_DATA__")?.data() ?: return null
-        return runCatching {
+        val pageProps = runCatching {
             JSONObject(raw).optJSONObject("props")?.optJSONObject("pageProps")
+        }.getOrNull() ?: return null
+
+        val stk = pageProps.optString("_stk", "").takeIf { it.isNotEmpty() }
+            ?: return pageProps
+        return runCatching {
+            JSONObject(crypto.decrypt(stk, pagePropsKey))
         }.getOrNull()
     }
 

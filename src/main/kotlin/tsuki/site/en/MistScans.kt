@@ -2,12 +2,10 @@ package tsuki.site.en
 
 import tsuki.MangaLoaderContext
 import tsuki.MangaSourceParser
-import tsuki.parsers.KeyoApp
+import tsuki.parsers.KeyoappV2
 
 import tsuki.model.MangaParserSource
 
 @MangaSourceParser("MISTSCANS", "Mist Scans", "en")
 internal class MistScans(context: MangaLoaderContext) :
-    KeyoApp(context, MangaParserSource.MISTSCANS, "mistscans.com", pageSize = 20) {
-    override fun popularMangaSelector(): String = ".series-splide .splide__slide"
-}
+    KeyoappV2(context, MangaParserSource.MISTSCANS, "mistscans.to", 20)
