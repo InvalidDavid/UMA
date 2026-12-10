@@ -139,14 +139,9 @@ internal abstract class GroupleParser(
         availableStates = EnumSet.of(MangaState.FINISHED, MangaState.ABANDONED, MangaState.UPCOMING),
     )
 
-    /**
-     * Since late 2026 most Grouple sites render /list as an empty #catalog-grid that a script fills from
-     * /api/catalog/search; the filter ids it needs are inlined as window.__FILTERS.<kind> = {id: name}.
-     * Null means the site still serves the old HTML list (e.g. AllHentai), which keeps the old path.
-     */
+    // null: the site still serves the old HTML list (e.g. AllHentai)
     private class CatalogInfo(
         val genres: Map<String, String>,
-        /** Lower-cased element name (genre, category, ...) to its element id. */
         val idsByName: Map<String, String>,
     )
 
@@ -162,8 +157,7 @@ internal abstract class GroupleParser(
             val jo = JSONObject(raw)
             return jo.keys().asSequence().associateWith { jo.getString(it) }
         }
-        // The page also lists each genre with its title count; hide genres the site has no titles for
-        // (e.g. "Мужчины" on ReadManga and Usagi), since filtering by one can only return nothing.
+        // skip genres with 0 titles
         val emptyGenres = doc.select("a.link-secondary[href*='/list/genre/']").mapNotNullTo(HashSet()) { a ->
             val name = a.selectFirst("span")?.text()?.trim() ?: return@mapNotNullTo null
             name.takeIf { a.selectFirst("small")?.text()?.trim()?.toIntOrNull() == 0 }
@@ -221,9 +215,7 @@ internal abstract class GroupleParser(
         if (offset != 0 || query.isEmpty() || list.length() == 0) {
             return result
         }
-        // The catalog ranks text matches by popularity only (on Usagi, "Кром" is 53rd behind every
-        // "Некромант"). The site's header search uses /search/suggestion, which puts close title
-        // matches first; show those first, as the site does. Other federation sites are skipped.
+        // the catalog ranks matches by popularity only: put the site's suggestions first
         val siteId = list.getJSONObject(0).optJSONObject("elementId")?.optInt("siteId", -1) ?: -1
         val suggested = runCatchingCancellable { fetchSuggestions(query, siteId) }.getOrDefault(emptyList())
         if (suggested.isEmpty()) return result
@@ -363,7 +355,6 @@ internal abstract class GroupleParser(
             publicUrl = response.request.url.toString(),
             description = (
                 root.selectFirst("div.cr-description__content")
-                    // newer layout: <div itemprop="description" data-expandable-content>
                     ?: doc.selectFirst("div[itemprop=description]")
                 )?.html()?.nullIfEmpty(),
             largeCoverUrl = coverImg?.attrAsAbsoluteUrlOrNull("src"),
@@ -372,7 +363,7 @@ internal abstract class GroupleParser(
             tags = root.select("a[href*='/list/genre/']")
                 .fold(manga.tags.toMutableSet()) { tags, a ->
                     val title = a.text().toTitleCase()
-                    // List entries from the catalog API already carry these genres (keyed by element id).
+                    // already on the list entry, keyed by id
                     if (tags.none { it.title.equals(title, ignoreCase = true) }) {
                         tags.add(
                             MangaTag(
