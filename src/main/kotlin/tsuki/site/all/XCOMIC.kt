@@ -20,6 +20,7 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.parseRaw
 
@@ -27,8 +28,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import tsuki.util.LinkResolver
-import java.security.MessageDigest
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -36,6 +35,7 @@ import okhttp3.Interceptor
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -372,11 +372,7 @@ internal class XCOMIC(context: MangaLoaderContext) :
         }
     }
 
-    /**
-     * https://xcomic.me/title/<id> must open the same entry as the list does (id from the bare title id,
-     * url = id + the list's default ?lang=). Without this the generic resolver keys the manga by its path,
-     * so a shared link and the library entry get different ids.
-     */
+    // same id and url as the list entry
     override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
         val segments = link.pathSegments.filter { it.isNotBlank() }
         if (segments.firstOrNull() != "title") return null
@@ -589,12 +585,7 @@ internal class XCOMIC(context: MangaLoaderContext) :
         all.sortedBy { it.number }
     }
 
-    /**
-     * generateUid(String) is a ×31 polynomial hash, and this site's short chapter codes collide under it:
-     * "m2ajm47:zao7vp" and "m2ajkr7:zao7vp" ('m'*31+'4' == 'k'*31+'r') get the same id, so two chapters of one
-     * title shared an id. Existing ids are kept (reading history is keyed by them); only a chapter whose id is
-     * already taken in this title gets one from a SHA-256 of its url.
-     */
+    // short chapter codes can collide under generateUid; re-id only the duplicates
     private fun List<MangaChapter>.withUniqueIds(): List<MangaChapter> {
         val seen = HashSet<Long>(size * 2)
         return map { ch ->
