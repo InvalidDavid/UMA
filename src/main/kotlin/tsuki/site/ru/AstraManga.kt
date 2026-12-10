@@ -126,13 +126,17 @@ internal class AstraManga(context: MangaLoaderContext) :
                     addQueryParameter("types", it.joinToString(","))
                 }
 
-                filter.tags.map { it.key }
-                    .takeIf { it.isNotEmpty() }
+                // tag keys carry TAG_PREFIX
+                val (includeTags, includeGenres) = filter.tags.map { it.key }.partition { it.startsWith(TAG_PREFIX) }
+                val (excludeTags, excludeGenres) = filter.tagsExclude.map { it.key }.partition { it.startsWith(TAG_PREFIX) }
+                includeGenres.takeIf { it.isNotEmpty() }
                     ?.let { addQueryParameter("genres", it.joinToString(",")) }
-
-                filter.tagsExclude.map { it.key }
-                    .takeIf { it.isNotEmpty() }
+                includeTags.takeIf { it.isNotEmpty() }
+                    ?.let { addQueryParameter("tags", it.joinToString(",") { k -> k.removePrefix(TAG_PREFIX) }) }
+                excludeGenres.takeIf { it.isNotEmpty() }
                     ?.let { addQueryParameter("exclude_genres", it.joinToString(",")) }
+                excludeTags.takeIf { it.isNotEmpty() }
+                    ?.let { addQueryParameter("exclude_tags", it.joinToString(",") { k -> k.removePrefix(TAG_PREFIX) }) }
 
                 if (filter.yearFrom > 0) addQueryParameter("year_from", filter.yearFrom.toString())
                 if (filter.yearTo > 0) addQueryParameter("year_to", filter.yearTo.toString())
@@ -164,7 +168,8 @@ internal class AstraManga(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val slug = manga.url
+        // links arrive as /manga/<slug>
+        val slug = manga.url.trimEnd('/').substringAfterLast('/')
         val titleUrl = "$apiUrl/titles/$slug"
         val json = webClient.httpGet(titleUrl).parseJson()
         val data = json.getJSONObject("data")
@@ -249,8 +254,8 @@ internal class AstraManga(context: MangaLoaderContext) :
         genresArray?.let { arr ->
             for (i in 0 until arr.length()) {
                 val genre = arr.getJSONObject(i)
-                val id = genre.getString("id")
-                val name = genre.getString("name")
+                val id = genre.get("id").toString()
+                val name = genre.getString("name").trim()
                 allTags.add(MangaTag(name, id, source))
             }
         }
@@ -258,9 +263,9 @@ internal class AstraManga(context: MangaLoaderContext) :
         tagsArray?.let { arr ->
             for (i in 0 until arr.length()) {
                 val tag = arr.getJSONObject(i)
-                val id = tag.getString("id")
-                val name = tag.getString("name")
-                if (allTags.none { it.title == name }) {
+                val id = TAG_PREFIX + tag.get("id").toString()
+                val name = tag.getString("name").trim()
+                if (allTags.none { it.title.equals(name, ignoreCase = true) }) {
                     allTags.add(MangaTag(name, id, source))
                 }
             }
@@ -344,6 +349,8 @@ internal class AstraManga(context: MangaLoaderContext) :
     }
 
     companion object {
+        private const val TAG_PREFIX = "t"
+
         private val GENRES = mapOf(
             "Аниме" to "1", "Антиутопия" to "2", "Апокалиптический" to "3", "Арт" to "4",
             "Безумие" to "5", "Боевик" to "6", "Боевые искусства" to "7", "Вестерн" to "8",
