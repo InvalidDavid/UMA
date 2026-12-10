@@ -4,8 +4,8 @@ import tsuki.MangaLoaderContext
 import tsuki.MangaSourceParser
 import tsuki.config.ConfigKey
 import tsuki.core.PagedMangaParser
-
 import tsuki.exception.ParseException
+
 import tsuki.model.Manga
 import tsuki.model.MangaChapter
 import tsuki.model.MangaListFilter
@@ -481,7 +481,7 @@ internal class MangaTek(context: MangaLoaderContext) :
     }
 
     private fun isPrimitive(v: Any?): Boolean = v is String || v is Number || v is Boolean
-    
+
     private object OverlayCrypto {
 
         private const val KEY = "ff453871399fe268588a0936b45376022d85ed0fd1292001d5102f6a30291dc1"
