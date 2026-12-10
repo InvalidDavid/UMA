@@ -103,8 +103,7 @@ internal class AinzScans(context: MangaLoaderContext) :
         .add("Origin", "https://$domain")
         .build()
 
-    // Older chapters' images on cdn.uqni.net are real JPEGs served as application/octet-stream;
-    // label them by extension so the image response carries an image/* type. The body is untouched.
+    // cdn.uqni.net serves images as application/octet-stream: set the type from the extension
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request())
         val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
@@ -120,8 +119,7 @@ internal class AinzScans(context: MangaLoaderContext) :
     }
 
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-        // /search?sort=latest orders by series activity and puts newly added series with no chapters
-        // first; the site's own Updates page reads /updates, which lists series by their newest chapter.
+        // /updates lists series by newest chapter, as the site's Updates page does
         if (order == SortOrder.UPDATED && filter.query.isNullOrBlank() && filter.tags.isEmpty() && filter.states.isEmpty()) {
             return getUpdatesPage(page, filter)
         }
