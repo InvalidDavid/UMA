@@ -39,6 +39,7 @@ import tsuki.util.metaValue
 import tsuki.util.nullIfEmpty
 import tsuki.util.parseFailed
 import tsuki.util.parseHtml
+import tsuki.util.parseJson
 import tsuki.util.parseSafe
 import tsuki.util.removeSuffix
 import tsuki.util.requireElementById
@@ -68,6 +69,7 @@ import okhttp3.Response
 import okhttp3.internal.closeQuietly
 import okio.IOException
 import org.json.JSONArray
+import org.json.JSONObject
 import org.jsoup.nodes.Element
 import java.net.HttpURLConnection
 import java.text.SimpleDateFormat
@@ -131,11 +133,168 @@ internal abstract class GroupleParser(
         )
 
     override suspend fun getFilterOptions() = MangaListFilterOptions(
-        availableTags = fetchAvailableTags(),
+        availableTags = catalogInfo.get()?.let { info ->
+            info.genres.mapTo(LinkedHashSet()) { (id, name) -> MangaTag(title = name.toTitleCase(), key = id, source = source) }
+        } ?: fetchAvailableTags(),
         availableStates = EnumSet.of(MangaState.FINISHED, MangaState.ABANDONED, MangaState.UPCOMING),
     )
 
+    // null: the site still serves the old HTML list (e.g. AllHentai)
+    private class CatalogInfo(
+        val genres: Map<String, String>,
+        val idsByName: Map<String, String>,
+    )
+
+    private val catalogInfo = suspendLazy(initializer = ::fetchCatalogInfo)
+
+    private suspend fun fetchCatalogInfo(): CatalogInfo? {
+        val doc = webClient.httpGet("https://$domain/list").parseHtml()
+        if (doc.getElementById("catalog-grid") == null) return null
+        val script = doc.select("script").joinToString("\n") { it.html() }
+        fun section(kind: String): Map<String, String> {
+            val raw = Regex("""window\.__FILTERS\.$kind\s*=\s*(\{[^;]*\});""").find(script)?.groupValues?.get(1)
+                ?: return emptyMap()
+            val jo = JSONObject(raw)
+            return jo.keys().asSequence().associateWith { jo.getString(it) }
+        }
+        // skip genres with 0 titles
+        val emptyGenres = doc.select("a.link-secondary[href*='/list/genre/']").mapNotNullTo(HashSet()) { a ->
+            val name = a.selectFirst("span")?.text()?.trim() ?: return@mapNotNullTo null
+            name.takeIf { a.selectFirst("small")?.text()?.trim()?.toIntOrNull() == 0 }
+        }
+        val genres = section("genre").filterValues { it.trim() !in emptyGenres }
+        val idsByName = HashMap<String, String>()
+        for (kind in listOf("genre", "category", "another", "limitation")) {
+            section(kind).forEach { (id, name) -> idsByName.putIfAbsent(name.lowercase(Locale.ROOT), id) }
+        }
+        return CatalogInfo(genres, idsByName)
+    }
+
+    private suspend fun getCatalogList(
+        offset: Int,
+        order: SortOrder,
+        filter: MangaListFilter,
+        info: CatalogInfo,
+    ): List<Manga> {
+        fun elementId(tag: MangaTag): String = tag.key.takeIf { k -> k.all { it.isDigit() } }
+            ?: requireNotNull(info.idsByName[tag.title.lowercase(Locale.ROOT)]) { "Tag ${tag.title} not found" }
+
+        val url = urlBuilder()
+            .addPathSegment("api")
+            .addPathSegment("catalog")
+            .addPathSegment("search")
+            .addQueryParameter("q", filter.query.orEmpty())
+            .addQueryParameter("offset", offset.toString())
+            .addQueryParameter(
+                "sortType",
+                when (order) {
+                    SortOrder.RATING -> "USER_RATING"
+                    SortOrder.ALPHABETICAL -> "NAME"
+                    SortOrder.UPDATED -> "DATE_UPDATE"
+                    SortOrder.NEWEST, SortOrder.ADDED -> "DATE_CREATE"
+                    else -> "RATING" // "по популярности", the old list's sortType=rate
+                },
+            )
+        if (filter.yearFrom > 0 || filter.yearTo > 0) {
+            url.addQueryParameter("years", "${filter.yearFrom.ifZero { YEAR_MIN }},${filter.yearTo.ifZero { YEAR_MAX }}")
+        }
+        filter.tags.forEach { url.addQueryParameter("includeElementIds", elementId(it)) }
+        filter.tagsExclude.forEach { url.addQueryParameter("excludeElementIds", elementId(it)) }
+        filter.states.forEach { state ->
+            when (state) {
+                MangaState.FINISHED -> url.addQueryParameter("includeProductionStatuses", "FINISHED")
+                MangaState.ABANDONED -> url.addQueryParameter("includeProductionStatuses", "CANCELED")
+                MangaState.UPCOMING -> url.addQueryParameter("includeSearchFilter", "WAIT_UPLOAD")
+                else -> Unit
+            }
+        }
+        val json = webClient.httpGet(url.build()).parseJson()
+        val list = json.optJSONArray("list") ?: return emptyList()
+        val result = (0 until list.length()).mapNotNull { i -> parseCatalogManga(list.getJSONObject(i)) }
+        val query = filter.query?.trim().orEmpty()
+        if (offset != 0 || query.isEmpty() || list.length() == 0) {
+            return result
+        }
+        // the catalog ranks matches by popularity only: put the site's suggestions first
+        val siteId = list.getJSONObject(0).optJSONObject("elementId")?.optInt("siteId", -1) ?: -1
+        val suggested = runCatchingCancellable { fetchSuggestions(query, siteId) }.getOrDefault(emptyList())
+        if (suggested.isEmpty()) return result
+        val seen = suggested.mapTo(HashSet()) { it.url }
+        return suggested + result.filterNot { it.url in seen }
+    }
+
+    private suspend fun fetchSuggestions(query: String, siteId: Int): List<Manga> {
+        val url = urlBuilder()
+            .addPathSegment("search")
+            .addPathSegment("suggestion")
+            .addQueryParameter("query", query)
+            .build()
+        val suggestions = webClient.httpGet(url).parseJson().optJSONArray("suggestions") ?: return emptyList()
+        return (0 until suggestions.length()).mapNotNull { i ->
+            val jo = suggestions.optJSONObject(i) ?: return@mapNotNull null
+            val element = jo.optJSONObject("elementId") ?: return@mapNotNull null
+            if (element.optString("type") != "MANGA" || element.optInt("siteId", -2) != siteId) return@mapNotNull null
+            val relUrl = jo.optString("link").nullIfEmpty()?.takeIf { it.startsWith("/") } ?: return@mapNotNull null
+            val rate = jo.optDouble("rate", Double.NaN)
+            val names = jo.optJSONArray("names")
+            Manga(
+                id = generateUid(relUrl),
+                url = relUrl,
+                publicUrl = "https://$domain$relUrl",
+                title = jo.optString("value").nullIfEmpty() ?: return@mapNotNull null,
+                altTitles = if (names == null) emptySet() else (0 until names.length()).mapNotNullTo(LinkedHashSet()) {
+                    names.optString(it).nullIfEmpty()
+                },
+                coverUrl = jo.optString("thumbnail").nullIfEmpty()?.replace("_p.", "."),
+                rating = if (rate.isNaN()) RATING_UNKNOWN else (rate / 10.0).toFloat().coerceIn(0f, 1f),
+                authors = setOfNotNull(jo.optString("additional").nullIfEmpty()),
+                contentRating = if (isNsfwSource) ContentRating.ADULT else null,
+                tags = emptySet(),
+                state = null,
+                source = source,
+            )
+        }
+    }
+
+    private fun parseCatalogManga(jo: JSONObject): Manga? {
+        val linkName = jo.optJSONObject("elementId")?.optString("linkName")?.nullIfEmpty() ?: return null
+        val relUrl = "/$linkName"
+        val rate = jo.optJSONObject("rating")?.optDouble("rate", Double.NaN) ?: Double.NaN
+        val elements = jo.optJSONArray("elements")
+        val tags = LinkedHashSet<MangaTag>()
+        if (elements != null) {
+            for (i in 0 until elements.length()) {
+                val el = elements.optJSONObject(i) ?: continue
+                if (el.optString("typeName") != "genre") continue
+                val name = el.optString("name").nullIfEmpty() ?: continue
+                tags.add(MangaTag(title = name.toTitleCase(), key = el.get("id").toString(), source = source))
+            }
+        }
+        return Manga(
+            id = generateUid(relUrl),
+            url = relUrl,
+            publicUrl = "https://$domain$relUrl",
+            title = jo.optString("name").nullIfEmpty() ?: linkName,
+            altTitles = emptySet(),
+            coverUrl = jo.optString("picUrl").nullIfEmpty(),
+            rating = if (rate.isNaN()) RATING_UNKNOWN else (rate / 10.0).toFloat().coerceIn(0f, 1f),
+            authors = emptySet(),
+            contentRating = if (isNsfwSource || jo.optBoolean("mature")) ContentRating.ADULT else null,
+            tags = tags,
+            state = when (jo.optString("productionStatus")) {
+                "PROGRESS" -> MangaState.ONGOING
+                "FINISHED" -> MangaState.FINISHED
+                "POSTPONED" -> MangaState.PAUSED
+                "CANCELED" -> MangaState.ABANDONED
+                "PLANNED" -> MangaState.UPCOMING
+                else -> null
+            },
+            source = source,
+        )
+    }
+
     override suspend fun getList(offset: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
+        catalogInfo.get()?.let { return getCatalogList(offset, order, filter, it) }
         val domain = domain
         val root = if (filter.isEmpty()) {
             webClient.httpGet(
@@ -194,17 +353,27 @@ internal abstract class GroupleParser(
                     element.text().split('/').mapNotNull { it.trim().nullIfEmpty() }
                 } + manga.altTitles,
             publicUrl = response.request.url.toString(),
-            description = root.selectFirst("div.cr-description__content")?.html(),
+            description = (
+                root.selectFirst("div.cr-description__content")
+                    ?: doc.selectFirst("div[itemprop=description]")
+                )?.html()?.nullIfEmpty(),
             largeCoverUrl = coverImg?.attrAsAbsoluteUrlOrNull("src"),
             coverUrl = manga.coverUrl
                 ?: coverImg?.attrAsAbsoluteUrlOrNull("src"),
             tags = root.select("a[href*='/list/genre/']")
-                .mapTo(manga.tags.toMutableSet()) { a ->
-                    MangaTag(
-                        title = a.text().toTitleCase(),
-                        key = a.attr("href").removeSuffix('/').substringAfterLast('/'),
-                        source = source,
-                    )
+                .fold(manga.tags.toMutableSet()) { tags, a ->
+                    val title = a.text().toTitleCase()
+                    // already on the list entry, keyed by id
+                    if (tags.none { it.title.equals(title, ignoreCase = true) }) {
+                        tags.add(
+                            MangaTag(
+                                title = title,
+                                key = a.attr("href").removeSuffix('/').substringAfterLast('/'),
+                                source = source,
+                            ),
+                        )
+                    }
+                    tags
                 },
             state = if (isRestricted) {
                 MangaState.RESTRICTED
