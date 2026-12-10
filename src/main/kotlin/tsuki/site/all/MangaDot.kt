@@ -175,8 +175,7 @@ internal class MangaDot(context: MangaLoaderContext) :
     @Volatile
     private var cachedGenres: Set<String>? = null
 
-    // The site's search page carries its current genre list (data.allGenres). Names outside it
-    // (e.g. "Gourmet") are tags in the API and are filtered with tags / excludeTags instead.
+    // genres from the search page's allGenres; other names are API tags
     @Suppress("UNCHECKED_CAST")
     private suspend fun getGenres(): Set<String> {
         cachedGenres?.let { return it }
@@ -263,7 +262,6 @@ internal class MangaDot(context: MangaLoaderContext) :
                 SortOrder.ALPHABETICAL -> "alphabetical" to "asc"
                 SortOrder.POPULARITY -> "views" to "desc"
                 SortOrder.RATING -> "rating" to "desc"
-                // The site ranks text searches by "relevance" (its default whenever a search is set).
                 SortOrder.RELEVANCE -> "relevance" to "desc"
                 SortOrder.ADDED -> "chapters" to "desc"
                 else -> "latest" to "desc"
@@ -342,7 +340,7 @@ internal class MangaDot(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga = coroutineScope {
-        // manga.url is the numeric id; a manga opened from a link arrives as "/manga/<id>".
+        // links arrive as /manga/<id>
         val mangaId = manga.url.trimEnd('/').substringAfterLast('/')
         val url = "$baseUrl/manga/$mangaId.data?_routes=pages/MangaDetailPage"
         val routeValue = fetchRscRoute(url, "pages/MangaDetailPage")
@@ -593,7 +591,7 @@ internal class MangaDot(context: MangaLoaderContext) :
     companion object {
         private const val TAG_PREFIX = "tag:"
 
-        // Fallback when the live list cannot be loaded: a snapshot of the site's allGenres.
+        // fallback when allGenres can't be loaded
         private val GENRES = setOf(
             "Action", "Adventure", "Comedy", "Drama", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi",
             "Slice of Life", "Sports", "Supernatural", "Thriller", "Isekai", "Martial Arts",
