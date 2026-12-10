@@ -27,6 +27,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import tsuki.util.LinkResolver
+import java.security.MessageDigest
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -370,6 +372,35 @@ internal class XCOMIC(context: MangaLoaderContext) :
         }
     }
 
+    /**
+     * https://xcomic.me/title/<id> must open the same entry as the list does (id from the bare title id,
+     * url = id + the list's default ?lang=). Without this the generic resolver keys the manga by its path,
+     * so a shared link and the library entry get different ids.
+     */
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val segments = link.pathSegments.filter { it.isNotBlank() }
+        if (segments.firstOrNull() != "title") return null
+        val titleId = segments.getOrNull(1)?.substringBefore('-')?.takeIf { it.isNotBlank() } ?: return null
+        val langs = link.translatedLangs().ifEmpty { DEFAULT_LANGS }.filter { it.isNotBlank() }.distinct()
+            .ifEmpty { listOf("en") }
+        return getDetails(
+            Manga(
+                id = generateUid(titleId),
+                url = titleId + "?lang=" + langs.joinToString(","),
+                publicUrl = "https://$domain/title/$titleId",
+                title = titleId,
+                altTitles = emptySet(),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                coverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
     private fun queryFromUrl(url: HttpUrl, order: SortOrder) = BrowseQuery(
         word = url.queryParameter("word") ?: url.queryParameter("q").orEmpty(),
         sort = url.queryParameter("sortby")?.takeIf { it.isNotBlank() } ?: sortFor(order),
@@ -512,6 +543,7 @@ internal class XCOMIC(context: MangaLoaderContext) :
                     chapters.map { it.copy(branch = label, scanlator = label) }
                 }
                 .sortedWith(compareBy({ it.number }, { it.branch ?: "" }))
+                .withUniqueIds()
 
             val primaryComicId = liveComics.first().key
             val primaryComic = fetchComicNode(primaryComicId)
@@ -555,6 +587,25 @@ internal class XCOMIC(context: MangaLoaderContext) :
             }
         }
         all.sortedBy { it.number }
+    }
+
+    /**
+     * generateUid(String) is a ×31 polynomial hash, and this site's short chapter codes collide under it:
+     * "m2ajm47:zao7vp" and "m2ajkr7:zao7vp" ('m'*31+'4' == 'k'*31+'r') get the same id, so two chapters of one
+     * title shared an id. Existing ids are kept (reading history is keyed by them); only a chapter whose id is
+     * already taken in this title gets one from a SHA-256 of its url.
+     */
+    private fun List<MangaChapter>.withUniqueIds(): List<MangaChapter> {
+        val seen = HashSet<Long>(size * 2)
+        return map { ch ->
+            if (seen.add(ch.id)) {
+                ch
+            } else {
+                val digest = MessageDigest.getInstance("SHA-256").digest(ch.url.toByteArray())
+                val strong = digest.take(8).fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }
+                ch.copy(id = generateUid(strong)).also { seen.add(it.id) }
+            }
+        }
     }
 
     private data class ChapterPage(val chapters: List<MangaChapter>, val total: Int?, val hasNext: Boolean)
