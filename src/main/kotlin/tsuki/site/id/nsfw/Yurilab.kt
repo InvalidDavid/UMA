@@ -2,21 +2,18 @@ package tsuki.site.id.nsfw
 
 import tsuki.MangaLoaderContext
 import tsuki.MangaSourceParser
+import tsuki.exception.ParseException
 import tsuki.parsers.MadaraParser
 
 import tsuki.model.ContentType
 import tsuki.model.Manga
 import tsuki.model.MangaChapter
-import tsuki.exception.ParseException
 import tsuki.model.MangaListFilter
 import tsuki.model.MangaListFilterCapabilities
 import tsuki.model.MangaParserSource
 import tsuki.model.MangaState
 import tsuki.model.MangaTag
 import tsuki.model.SortOrder
-import tsuki.util.urlEncoded
-import org.jsoup.HttpStatusException
-import java.net.HttpURLConnection
 
 import tsuki.util.attrAsRelativeUrl
 import tsuki.util.attrOrNull
@@ -26,14 +23,17 @@ import tsuki.util.parseHtml
 import tsuki.util.textOrNull
 import tsuki.util.toAbsoluteUrl
 import tsuki.util.toTitleCase
+import tsuki.util.urlEncoded
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.jsoup.HttpStatusException
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.HttpURLConnection
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -48,11 +48,7 @@ internal class YuriLab(context: MangaLoaderContext) :
     override val filterCapabilities: MangaListFilterCapabilities
         get() = super.filterCapabilities.copy(isMultipleTagsSupported = true)
 
-    /**
-     * Genre pages live at /series-genre/<slug>/ here, not the /manga-genre/<slug>/ the base class
-     * builds (that 404s), so every filter goes through the site's search: ?genre[]=a&genre[]=b&op=1
-     * (op=1: titles with all of the genres).
-     */
+    // /manga-genre/ 404s here; filter via search (op=1: all genres)
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
         val url = buildString {
             append("https://").append(domain)
@@ -90,7 +86,7 @@ internal class YuriLab(context: MangaLoaderContext) :
         val doc = try {
             webClient.httpGet(url).parseHtml()
         } catch (e: HttpStatusException) {
-            // A page past the last one is a 404 on this site.
+            // past the last page
             if (page > 0 && e.statusCode == HttpURLConnection.HTTP_NOT_FOUND) return emptyList()
             throw ParseException("Can't fetch data from source!", url)
         }
@@ -103,7 +99,7 @@ internal class YuriLab(context: MangaLoaderContext) :
         }
         return super.parseMangaList(doc).map { manga ->
             manga.copy(
-                // .post-title also holds the excerpt, genres and chapter count on this theme
+                // .post-title also holds the excerpt
                 title = titles[manga.url]?.trim()?.ifEmpty { null } ?: manga.title,
                 coverUrl = manga.coverUrl?.replace(Regex("""-\d+x\d+(?=\.\w+$)"""), ""),
             )
