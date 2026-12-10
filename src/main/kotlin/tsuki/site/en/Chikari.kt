@@ -32,10 +32,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 import java.util.EnumSet
+import java.util.Locale
 
 @MangaSourceParser("CHIKARI", "Chikari", "en")
 class Chikari(context: MangaLoaderContext) :
-    PagedMangaParser(context, MangaParserSource.CHIKARI, pageSize = 36) {
+    PagedMangaParser(context, MangaParserSource.CHIKARI, 36) {
 
     override val configKeyDomain = ConfigKey.Domain("chikari.moe")
 
@@ -73,7 +74,7 @@ class Chikari(context: MangaLoaderContext) :
             ContentType.MANGA,
             ContentType.MANHWA,
             ContentType.MANHUA,
-            ContentType.OTHER, // OEL
+            ContentType.OTHER,
         ),
         availableContentRating = EnumSet.of(ContentRating.SAFE, ContentRating.ADULT),
     )
@@ -101,74 +102,35 @@ class Chikari(context: MangaLoaderContext) :
             addQueryParameter("offset", offset.toString())
             addQueryParameter("adult", (filter.contentRating.oneOrThrowIfMany() == ContentRating.ADULT).toString())
 
-            filter.query?.takeIf { it.isNotBlank() }?.let {
-                addQueryParameter("q", it)
-            }
-
-            filter.tags.forEach { tag ->
-                addQueryParameter("genre", tag.key)
-            }
-
-            filter.tagsExclude.forEach { tag ->
-                addQueryParameter("genre_exclude", tag.key)
-            }
-
-            filter.types.forEach { type ->
-                addQueryParameter("type", type.toQueryParam())
-            }
-
-            filter.states.firstOrNull()?.let { state ->
-                addQueryParameter("status", state.toQueryParam())
-            }
-
-            if (filter.year != YEAR_UNKNOWN) {
-                addQueryParameter("year", filter.year.toString())
-            }
+            filter.query?.takeIf { it.isNotBlank() }?.let { addQueryParameter("q", it) }
+            filter.tags.forEach { addQueryParameter("genre", it.key) }
+            filter.tagsExclude.forEach { addQueryParameter("genre_exclude", it.key) }
+            filter.types.forEach { addQueryParameter("type", it.toQueryParam()) }
+            filter.states.firstOrNull()?.let { addQueryParameter("status", it.toQueryParam()) }
+            if (filter.year != YEAR_UNKNOWN) addQueryParameter("year", filter.year.toString())
         }.build().toString()
     }
 
     private fun parseMangaList(json: JSONObject): List<Manga> {
         val items = json.getJSONArray("items")
-        return (0 until items.length()).mapNotNull { index ->
-            parseMangaItem(items.getJSONObject(index))
-        }
+        return (0 until items.length()).mapNotNull { parseMangaItem(items.getJSONObject(it)) }
     }
-
-    private fun parseStatus(status: String?): MangaState? = when (status?.lowercase()) {
-        "releasing" -> MangaState.ONGOING
-        "completed" -> MangaState.FINISHED
-        "hiatus" -> MangaState.PAUSED
-        "cancelled" -> MangaState.ABANDONED
-        else -> null
-    }
-
-    private fun normalizeRating(rating: Double): Float =
-        if (rating > 0) rating.toFloat() / 10f else RATING_UNKNOWN
-
-    private fun parseContentRating(isNsfw: Boolean): ContentRating =
-        if (isNsfw) ContentRating.ADULT else ContentRating.SAFE
 
     private fun parseMangaItem(item: JSONObject): Manga? {
         val slug = item.optString("slug").takeIf { it.isNotEmpty() } ?: return null
         val title = item.optString("title").takeIf { it.isNotEmpty() } ?: return null
-
         val url = "/series/$slug".toAbsoluteUrl(domain)
-        val state = parseStatus(item.optString("status"))
-        val rating = normalizeRating(item.optDouble("rating", 0.0))
-        val contentRating = parseContentRating(item.optBoolean("is_nsfw", false))
-        val coverUrl = item.optString("cover_url").takeIf { it.isNotEmpty() }
-
         return Manga(
             id = generateUid(slug),
             title = title,
             altTitles = emptySet(),
             url = url,
             publicUrl = url,
-            rating = rating,
-            contentRating = contentRating,
-            coverUrl = coverUrl,
+            rating = normalizeRating(item.optDouble("rating", 0.0)),
+            contentRating = parseContentRating(item.optBoolean("is_nsfw", false)),
+            coverUrl = item.optString("cover_url").takeIf { it.isNotEmpty() },
             tags = emptySet(),
-            state = state,
+            state = parseStatus(item.optString("status")),
             authors = emptySet(),
             source = source,
         )
@@ -180,9 +142,7 @@ class Chikari(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        synchronized(detailsCacheLock) {
-            detailsCache[manga.url]?.let { return it }
-        }
+        synchronized(detailsCacheLock) { detailsCache[manga.url]?.let { return it } }
 
         val result = try {
             coroutineScope {
@@ -196,43 +156,32 @@ class Chikari(context: MangaLoaderContext) :
                 val cover = data.optString("cover_url").takeIf { it.isNotEmpty() } ?: manga.coverUrl
                 val description = data.optString("description").takeIf { it.isNotEmpty() } ?: ""
 
-                val state = parseStatus(data.optString("status"))
-
                 val allTags = mutableSetOf<MangaTag>()
-
-                data.optJSONArray("genres")?.let { genresArray ->
-                    for (i in 0 until genresArray.length()) {
-                        val genreObj = genresArray.optJSONObject(i) ?: continue
-                        val genreSlug = genreObj.optString("slug")
-                        val genreName = genreObj.optString("name")
-                        if (genreSlug.isNotBlank() && genreName.isNotBlank()) {
-                            allTags.add(MangaTag(key = genreSlug, title = genreName, source = source))
+                data.optJSONArray("genres")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val g = arr.optJSONObject(i) ?: continue
+                        val gs = g.optString("slug")
+                        val gn = g.optString("name")
+                        if (gs.isNotBlank() && gn.isNotBlank()) {
+                            allTags.add(MangaTag(key = gs, title = gn, source = source))
                         }
                     }
                 }
 
                 val authors = mutableSetOf<String>()
-                data.optJSONArray("authors")?.let { authorsArray ->
-                    for (i in 0 until authorsArray.length()) {
-                        val authorObj = authorsArray.optJSONObject(i) ?: continue
-                        val authorName = authorObj.optString("name")
-                        if (authorName.isNotBlank()) {
-                            authors.add(authorName)
-                        }
+                data.optJSONArray("authors")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val a = arr.optJSONObject(i) ?: continue
+                        a.optString("name").takeIf { it.isNotBlank() }?.let { authors.add(it) }
                     }
                 }
 
                 val altTitles = mutableSetOf<String>()
-                data.optJSONArray("alt_titles")?.let { altArray ->
-                    for (i in 0 until altArray.length()) {
-                        altArray.optString(i)?.takeIf { it.isNotBlank() }?.let { altTitles.add(it) }
+                data.optJSONArray("alt_titles")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        arr.optString(i).takeIf { it.isNotBlank() }?.let { altTitles.add(it) }
                     }
                 }
-
-                val rating = normalizeRating(data.optDouble("rating", 0.0))
-                val contentRating = parseContentRating(data.optBoolean("is_nsfw", false))
-
-                val chapters = chaptersDeferred.await()
 
                 manga.copy(
                     title = title,
@@ -241,26 +190,23 @@ class Chikari(context: MangaLoaderContext) :
                     authors = authors,
                     tags = allTags,
                     altTitles = altTitles,
-                    state = state,
-                    rating = rating,
-                    contentRating = contentRating,
-                    chapters = chapters,
+                    state = parseStatus(data.optString("status")),
+                    rating = normalizeRating(data.optDouble("rating", 0.0)),
+                    contentRating = parseContentRating(data.optBoolean("is_nsfw", false)),
+                    chapters = chaptersDeferred.await(),
                 )
             }
         } catch (_: Exception) {
             manga
         }
 
-        synchronized(detailsCacheLock) {
-            detailsCache[manga.url] = result
-        }
+        synchronized(detailsCacheLock) { detailsCache[manga.url] = result }
         return result
     }
 
     private suspend fun fetchChapters(slug: String, detailsJson: JSONObject? = null): List<MangaChapter> {
         try {
-            val limit = 200 // server-enforced max page size
-
+            val limit = 200
             fun buildUrl(offset: Int) =
                 "https://$domain/api/series/$slug/chapters".toHttpUrl().newBuilder()
                     .addQueryParameter("order", "desc")
@@ -271,81 +217,114 @@ class Chikari(context: MangaLoaderContext) :
 
             val firstResponse = webClient.httpGet(buildUrl(0)).parseJson()
             val total = firstResponse.optInt("total", 0)
-            val allChapters = mutableListOf<MangaChapter>()
 
+            val allDtos = mutableListOf<JSONObject>()
             firstResponse.optJSONArray("items")?.let { items ->
-                allChapters.addAll(parseChapterArray(items, slug))
+                for (i in 0 until items.length()) allDtos.add(items.getJSONObject(i))
             }
 
-            val remainingOffsets = (allChapters.size until total step limit).toList()
-
+            val remainingOffsets = (allDtos.size until total step limit).toList()
             if (remainingOffsets.isNotEmpty()) {
                 val pages = coroutineScope {
                     remainingOffsets.map { offset ->
                         async {
                             runCatching {
                                 val response = webClient.httpGet(buildUrl(offset)).parseJson()
-                                response.optJSONArray("items")
-                                    ?.let { parseChapterArray(it, slug) }
-                                    ?: emptyList()
+                                val items = response.optJSONArray("items") ?: return@runCatching emptyList()
+                                (0 until items.length()).map { items.getJSONObject(it) }
                             }.getOrDefault(emptyList())
                         }
                     }.awaitAll()
                 }
-                pages.forEach { allChapters.addAll(it) }
+                pages.forEach { allDtos.addAll(it) }
             }
 
-            if (allChapters.isNotEmpty()) {
-                return allChapters.distinctBy { it.number }.sortedBy { it.number }
+            if (allDtos.isNotEmpty()) {
+                return allDtos
+                    .flatMap { parseChapterDto(it, slug) }
+                    .distinctBy { it.id }
+                    .sortedBy { it.number }
             }
         } catch (_: Exception) {
         }
 
         if (detailsJson != null) {
-            val allChapters = mutableListOf<MangaChapter>()
-            detailsJson.optJSONArray("chapters_head")?.let { allChapters.addAll(parseChapterArray(it, slug)) }
-            detailsJson.optJSONArray("chapters_tail")?.let { allChapters.addAll(parseChapterArray(it, slug)) }
-            return allChapters.distinctBy { it.number }.sortedBy { it.number }
+            val allDtos = mutableListOf<JSONObject>()
+            detailsJson.optJSONArray("chapters_head")?.let { arr ->
+                for (i in 0 until arr.length()) allDtos.add(arr.getJSONObject(i))
+            }
+            detailsJson.optJSONArray("chapters_tail")?.let { arr ->
+                for (i in 0 until arr.length()) allDtos.add(arr.getJSONObject(i))
+            }
+            return allDtos
+                .flatMap { parseChapterDto(it, slug) }
+                .distinctBy { it.id }
+                .sortedBy { it.number }
         }
         return emptyList()
     }
 
-    private fun parseChapterArray(array: JSONArray, slug: String): List<MangaChapter> {
-        return (0 until array.length()).mapNotNull { index ->
-            val ch = array.optJSONObject(index) ?: return@mapNotNull null
-            val number = ch.optDouble("number", 0.0).toFloat()
-            val title = ch.optString("title").takeIf { it.isNotEmpty() } ?: "Chapter $number"
-            val createdAt = parseDate(ch.optString("created_at"))
-            val chapterUrl = "/reader/$slug/$number".toAbsoluteUrl(domain)
+    private fun parseChapterDto(dto: JSONObject, slug: String): List<MangaChapter> {
+        val numberRaw = dto.opt("number")
+        val number: Double? = if (numberRaw == null || numberRaw == JSONObject.NULL) null
+        else dto.optDouble("number")
+        val token = number?.toString()?.removeSuffix(".0") ?: "oneshot"
+        val baseUrl = "/reader/$slug/$token".toAbsoluteUrl(domain)
 
+        val displayTitle = if (number == null) "Oneshot" else "Chapter $token"
+
+        val uploadDate = parseDate(dto.optString("created_at"))
+
+        val scans = dto.optJSONArray("scans")
+        if (scans == null || scans.length() == 0) {
+            return listOf(
+                MangaChapter(
+                    id = generateUid("$slug-$token"),
+                    url = baseUrl,
+                    title = displayTitle,
+                    number = number?.toFloat() ?: 0f,
+                    volume = 0,
+                    uploadDate = uploadDate,
+                    scanlator = null,
+                    branch = null,
+                    source = source,
+                )
+            )
+        }
+
+        return (0 until scans.length()).mapNotNull { i ->
+            val scan = scans.optJSONObject(i) ?: return@mapNotNull null
+            val scanSlug = scan.optString("slug").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val scanName = scan.optString("name").takeIf { it.isNotBlank() }
             MangaChapter(
-                id = generateUid("$slug-$number"),
-                url = chapterUrl,
-                title = title,
-                number = number,
+                id = generateUid("$slug-$token-$scanSlug"),
+                url = "$baseUrl?scan=$scanSlug",
+                title = displayTitle,
+                number = number?.toFloat() ?: 0f,
                 volume = 0,
-                uploadDate = createdAt,
-                scanlator = null,
-                branch = null,
+                uploadDate = uploadDate,
+                scanlator = scanName,
+                branch = scanSlug,
                 source = source,
             )
         }
     }
 
-    private fun parseDate(dateStr: String): Long =
-        try {
-            Instant.parse(dateStr).toEpochMilli()
-        } catch (_: Exception) {
-            0L
-        }
-
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         try {
-            val segments = chapter.url.trimEnd('/').split('/')
-            if (segments.size < 2) return emptyList()
-            val slug = segments[segments.size - 2]
-            val number = segments[segments.size - 1]
-            val response = webClient.httpGet("https://$domain/api/series/$slug/chapters/$number").parseJson()
+            val parsed = chapter.url.toHttpUrl()
+            val segments = parsed.pathSegments
+            // /reader/<slug>/<token>?scan=<scanSlug>
+            if (segments.size < 3) return emptyList()
+            val slug = segments[1]
+            val token = segments[2]
+            val scan = parsed.queryParameter("scan")
+
+            val builder = "https://$domain/api/series/$slug/chapters/$token"
+                .toHttpUrl().newBuilder()
+            scan?.let { builder.addQueryParameter("scan", it) }
+
+            val response = webClient.httpGet(builder.build().toString()).parseJson()
             val pagesArray = response.optJSONArray("pages") ?: return emptyList()
 
             return (0 until pagesArray.length()).map { i ->
@@ -367,18 +346,34 @@ class Chikari(context: MangaLoaderContext) :
             val slug = seed.url.substringAfterLast("/")
             val response = webClient.httpGet("https://$domain/api/series/$slug/similar")
             val array = response.toJSONArray()
-            return (0 until array.length()).mapNotNull { index ->
-                parseMangaItem(array.getJSONObject(index))
-            }
+            return (0 until array.length()).mapNotNull { parseMangaItem(array.getJSONObject(it)) }
         } catch (_: Exception) {
             return emptyList()
         }
     }
 
     private fun okhttp3.Response.toJSONArray(): JSONArray {
-        val body = body?.string() ?: throw tsuki.exception.ParseException("Empty response body", request.url.toString())
+        val body = body?.string()
+            ?: throw tsuki.exception.ParseException("Empty response body", request.url.toString())
         return JSONArray(body)
     }
+
+    private fun parseStatus(status: String?): MangaState? = when (status?.lowercase(Locale.ROOT)) {
+        "releasing" -> MangaState.ONGOING
+        "completed" -> MangaState.FINISHED
+        "hiatus" -> MangaState.PAUSED
+        "cancelled" -> MangaState.ABANDONED
+        else -> null
+    }
+
+    private fun normalizeRating(rating: Double): Float =
+        if (rating > 0) rating.toFloat() / 10f else RATING_UNKNOWN
+
+    private fun parseContentRating(isNsfw: Boolean): ContentRating =
+        if (isNsfw) ContentRating.ADULT else ContentRating.SAFE
+
+    private fun parseDate(dateStr: String): Long =
+        runCatching { Instant.parse(dateStr).toEpochMilli() }.getOrDefault(0L)
 
     private fun ContentType.toQueryParam(): String = when (this) {
         ContentType.MANGA -> "manga"
@@ -400,6 +395,11 @@ class Chikari(context: MangaLoaderContext) :
         if (startsWith("http")) this else "https://$domain$this"
 
     companion object {
+        private val TITLE_PREFIX_REGEX = Regex(
+            """^\s*(?:(?:chapter|ch\.?)\s*[\d.]+\s*[\p{Pd}:.]?\s*|[\d.]+\s*:\s*)""",
+            RegexOption.IGNORE_CASE,
+        )
+
         private val GENRES = mapOf(
             "action" to "Action",
             "adult" to "Adult",
