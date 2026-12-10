@@ -8,10 +8,13 @@ import tsuki.network.OkHttpWebClient
 import tsuki.model.MangaChapter
 import tsuki.model.MangaPage
 import tsuki.model.MangaParserSource
+import tsuki.model.MangaTag
 
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
+import tsuki.util.runCatchingCancellable
 import tsuki.util.toAbsoluteUrl
+import tsuki.util.urlEncoded
 
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
@@ -31,6 +34,17 @@ internal class Hijala(context: MangaLoaderContext) :
     MangaThemesia(context, MangaParserSource.HIJALA, "hijala.com") { // adjust domain if needed
 
     override val dateFormat = SimpleDateFormat("MMMM dd, yyyy", Locale("ar"))
+
+    // some genres are listed twice; keep the id that has titles
+    override suspend fun fetchGenres(): Set<MangaTag> =
+        super.fetchGenres().groupBy { it.title.trim() }.values.mapTo(LinkedHashSet()) { same ->
+            if (same.size == 1) same.single() else same.firstOrNull { hasTitles(it) } ?: same.first()
+        }
+
+    private suspend fun hasTitles(tag: MangaTag): Boolean = runCatchingCancellable {
+        webClient.httpGet("https://$domain/$mangaDirectory/?genre%5B%5D=${tag.key.urlEncoded()}")
+            .parseHtml().selectFirst(".bsx") != null
+    }.getOrDefault(false)
 
     override val webClient = OkHttpWebClient(
         context.httpClient.newBuilder()
