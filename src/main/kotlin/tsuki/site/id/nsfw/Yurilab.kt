@@ -7,9 +7,16 @@ import tsuki.parsers.MadaraParser
 import tsuki.model.ContentType
 import tsuki.model.Manga
 import tsuki.model.MangaChapter
+import tsuki.exception.ParseException
+import tsuki.model.MangaListFilter
 import tsuki.model.MangaListFilterCapabilities
 import tsuki.model.MangaParserSource
+import tsuki.model.MangaState
 import tsuki.model.MangaTag
+import tsuki.model.SortOrder
+import tsuki.util.urlEncoded
+import org.jsoup.HttpStatusException
+import java.net.HttpURLConnection
 
 import tsuki.util.attrAsRelativeUrl
 import tsuki.util.attrOrNull
@@ -39,11 +46,67 @@ internal class YuriLab(context: MangaLoaderContext) :
     override val withoutAjax = true
 
     override val filterCapabilities: MangaListFilterCapabilities
-        get() = super.filterCapabilities.copy(isMultipleTagsSupported = false)
+        get() = super.filterCapabilities.copy(isMultipleTagsSupported = true)
+
+    /**
+     * Genre pages live at /series-genre/<slug>/ here, not the /manga-genre/<slug>/ the base class
+     * builds (that 404s), so every filter goes through the site's search: ?genre[]=a&genre[]=b&op=1
+     * (op=1: titles with all of the genres).
+     */
+    override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
+        val url = buildString {
+            append("https://").append(domain)
+            if (page > 0) append("/page/").append(page + 1)
+            append("/?s=").append(filter.query?.urlEncoded().orEmpty())
+            append("&post_type=wp-manga")
+            filter.tags.forEach { append("&genre%5B%5D=").append(it.key.urlEncoded()) }
+            if (filter.tags.size > 1) append("&op=1")
+            filter.states.forEach {
+                append("&status%5B%5D=")
+                append(
+                    when (it) {
+                        MangaState.ONGOING -> "on-going"
+                        MangaState.FINISHED -> "end"
+                        MangaState.ABANDONED -> "canceled"
+                        MangaState.PAUSED -> "on-hold"
+                        MangaState.UPCOMING -> "upcoming"
+                        else -> throw IllegalArgumentException("$it not supported")
+                    },
+                )
+            }
+            if (filter.year != 0) append("&release=").append(filter.year)
+            append("&m_orderby=")
+            append(
+                when (order) {
+                    SortOrder.POPULARITY -> "views"
+                    SortOrder.UPDATED -> "latest"
+                    SortOrder.NEWEST -> "new-manga"
+                    SortOrder.ALPHABETICAL -> "alphabet"
+                    SortOrder.RATING -> "rating"
+                    else -> ""
+                },
+            )
+        }
+        val doc = try {
+            webClient.httpGet(url).parseHtml()
+        } catch (e: HttpStatusException) {
+            // A page past the last one is a 404 on this site.
+            if (page > 0 && e.statusCode == HttpURLConnection.HTTP_NOT_FOUND) return emptyList()
+            throw ParseException("Can't fetch data from source!", url)
+        }
+        return parseMangaList(doc)
+    }
 
     override fun parseMangaList(doc: Document): List<Manga> {
+        val titles = doc.select("div.manga__item").associate { item ->
+            item.selectFirst("a")?.attrAsRelativeUrl("href") to item.selectFirst(".post-title h2, .post-title h3")?.text()
+        }
         return super.parseMangaList(doc).map { manga ->
-            manga.copy(coverUrl = manga.coverUrl?.replace(Regex("""-\d+x\d+(?=\.\w+$)"""), ""))
+            manga.copy(
+                // .post-title also holds the excerpt, genres and chapter count on this theme
+                title = titles[manga.url]?.trim()?.ifEmpty { null } ?: manga.title,
+                coverUrl = manga.coverUrl?.replace(Regex("""-\d+x\d+(?=\.\w+$)"""), ""),
+            )
         }
     }
 
