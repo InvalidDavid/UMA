@@ -15,8 +15,7 @@ internal class EnThunderScans(context: MangaLoaderContext) :
     override val mangaDirectory = "comics"
     override val chapterListSelector = "div.bxcl li:not(:has(a[data-bs-target='#lockedChapterModal']))"
 
-    // The site enters some genre names in lower case ("demons", "isekai", "time travel"); show them
-    // capitalised, in the filter and on a title's page alike. Keys are unchanged.
+    // some genre names are lower case on the site
     override suspend fun fetchGenres(): Set<MangaTag> = super.fetchGenres().mapTo(LinkedHashSet()) { it.capitalised() }
 
     override suspend fun getDetails(manga: Manga): Manga {
