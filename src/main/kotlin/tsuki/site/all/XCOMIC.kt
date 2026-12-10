@@ -20,6 +20,7 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.parseRaw
 
@@ -34,6 +35,7 @@ import okhttp3.Interceptor
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -370,6 +372,31 @@ internal class XCOMIC(context: MangaLoaderContext) :
         }
     }
 
+    // same id and url as the list entry
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val segments = link.pathSegments.filter { it.isNotBlank() }
+        if (segments.firstOrNull() != "title") return null
+        val titleId = segments.getOrNull(1)?.substringBefore('-')?.takeIf { it.isNotBlank() } ?: return null
+        val langs = link.translatedLangs().ifEmpty { DEFAULT_LANGS }.filter { it.isNotBlank() }.distinct()
+            .ifEmpty { listOf("en") }
+        return getDetails(
+            Manga(
+                id = generateUid(titleId),
+                url = titleId + "?lang=" + langs.joinToString(","),
+                publicUrl = "https://$domain/title/$titleId",
+                title = titleId,
+                altTitles = emptySet(),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                coverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
     private fun queryFromUrl(url: HttpUrl, order: SortOrder) = BrowseQuery(
         word = url.queryParameter("word") ?: url.queryParameter("q").orEmpty(),
         sort = url.queryParameter("sortby")?.takeIf { it.isNotBlank() } ?: sortFor(order),
@@ -512,6 +539,7 @@ internal class XCOMIC(context: MangaLoaderContext) :
                     chapters.map { it.copy(branch = label, scanlator = label) }
                 }
                 .sortedWith(compareBy({ it.number }, { it.branch ?: "" }))
+                .withUniqueIds()
 
             val primaryComicId = liveComics.first().key
             val primaryComic = fetchComicNode(primaryComicId)
@@ -555,6 +583,20 @@ internal class XCOMIC(context: MangaLoaderContext) :
             }
         }
         all.sortedBy { it.number }
+    }
+
+    // short chapter codes can collide under generateUid; re-id only the duplicates
+    private fun List<MangaChapter>.withUniqueIds(): List<MangaChapter> {
+        val seen = HashSet<Long>(size * 2)
+        return map { ch ->
+            if (seen.add(ch.id)) {
+                ch
+            } else {
+                val digest = MessageDigest.getInstance("SHA-256").digest(ch.url.toByteArray())
+                val strong = digest.take(8).fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }
+                ch.copy(id = generateUid(strong)).also { seen.add(it.id) }
+            }
+        }
     }
 
     private data class ChapterPage(val chapters: List<MangaChapter>, val total: Int?, val hasNext: Boolean)
