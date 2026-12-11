@@ -18,9 +18,13 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
+import tsuki.util.attrAsRelativeUrl
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
+import tsuki.util.toAbsoluteUrl
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -49,7 +53,7 @@ internal class MangaDNA(context: MangaLoaderContext) :
         get() = MangaListFilterCapabilities(
             isSearchSupported = true,
             isSearchWithFiltersSupported = true,
-            isMultipleTagsSupported = true,
+            isMultipleTagsSupported = false,
             isTagsExclusionSupported = false,
         )
 
@@ -91,13 +95,13 @@ internal class MangaDNA(context: MangaLoaderContext) :
     private fun parseMangaList(document: Document): List<Manga> =
         document.select("div.home-item").mapNotNull { card ->
             val link = card.selectFirst("h3.htitle a, .hthumb a") ?: return@mapNotNull null
-            val url = link.attr("abs:href")
+            val url = link.attrAsRelativeUrl("href")
             Manga(
-                id = generateUid(url),
+                id = legacyUid(url),
                 title = link.attr("title").ifBlank { link.text() },
                 altTitles = emptySet(),
                 url = url,
-                publicUrl = url,
+                publicUrl = url.toAbsoluteUrl(domain),
                 rating = RATING_UNKNOWN,
                 contentRating = null,
                 coverUrl = card.selectFirst("img")?.imgAttr(),
@@ -109,7 +113,7 @@ internal class MangaDNA(context: MangaLoaderContext) :
         }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val document = webClient.httpGet(manga.publicUrl).parseHtml()
+        val document = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
         val info = document.selectFirst("div.summary_content_wrap, div.tab-summary") ?: document
 
         val title = document.selectFirst("h1.entry-title")?.text()
@@ -170,14 +174,14 @@ internal class MangaDNA(context: MangaLoaderContext) :
 
         val chapters = document.select("ul.row-content-chapter li.a-h").mapNotNull { li ->
             val link = li.selectFirst("a.chapter-name, a") ?: return@mapNotNull null
-            val url = link.attr("abs:href")
+            val url = link.attrAsRelativeUrl("href")
             val name = link.text()
             val time = li.selectFirst(".chapter-time")
             val raw = time?.attr("title")?.takeIf { it.isNotEmpty() }
                 ?: time?.text().orEmpty()
 
             MangaChapter(
-                id = generateUid(url),
+                id = legacyUid(url),
                 title = name,
                 number = extractChapterNumber(name),
                 volume = 0,
@@ -207,7 +211,7 @@ internal class MangaDNA(context: MangaLoaderContext) :
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val document = webClient.httpGet(chapter.url).parseHtml()
+        val document = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
         return document.select("div.read-content img").mapNotNull { img ->
             val url = img.imgAttr() ?: return@mapNotNull null
             MangaPage(
@@ -218,6 +222,30 @@ internal class MangaDNA(context: MangaLoaderContext) :
             )
         }
     }
+
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        if (link.pathSegments.firstOrNull() != "manga" || link.pathSegments.getOrNull(1).isNullOrBlank()) return null
+        val url = "/manga/${link.pathSegments[1]}"
+        return getDetails(
+            Manga(
+                id = legacyUid(url),
+                title = "",
+                altTitles = emptySet(),
+                url = url,
+                publicUrl = url.toAbsoluteUrl(domain),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                coverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
+    // ids were made from the absolute url; keep them
+    private fun legacyUid(url: String) = generateUid("https://mangadna.com$url")
 
     private fun parseState(raw: String?): MangaState? = when (raw?.lowercase(Locale.ROOT)) {
         "ongoing" -> MangaState.ONGOING
