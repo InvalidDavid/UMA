@@ -18,11 +18,18 @@ import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 import tsuki.model.ContentType
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
+import tsuki.util.parseJson
 import tsuki.util.toAbsoluteUrl
+import tsuki.util.toRelativeUrl
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
@@ -39,6 +46,11 @@ internal class Submanhwa(context: MangaLoaderContext) :
 
     @Volatile
     private var genresCache: Set<MangaTag>? = null
+
+    @Volatile
+    private var latestCache: List<Manga> = emptyList()
+
+    private val chapterListConfig = Regex("""var\s+C\s*=\s*(\{"url":"[^"]*lista-capitulos[^\n]*?\});""")
 
     override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
         super.onCreateConfig(keys)
@@ -111,13 +123,16 @@ internal class Submanhwa(context: MangaLoaderContext) :
         }
     }
 
+    // the home page lists every recent update at once; page 1 fetches it, later pages slice that fetch
     private suspend fun parseLatestList(page: Int): List<Manga> {
-        if (page > 1) return emptyList()
-        val doc = webClient.httpGet("https://$domain").parseHtml()
-        return doc.select("article.up-card").mapNotNull { element ->
-            val a = element.selectFirst("a.up-title") ?: element.selectFirst("a") ?: return@mapNotNull null
-            element.toManga(a.text().trim(), a.absUrl("href"))
+        if (page == 1 || latestCache.isEmpty()) {
+            val doc = webClient.httpGet("https://$domain").parseHtml()
+            latestCache = doc.select("article.up-card").mapNotNull { element ->
+                val a = element.selectFirst("a.up-title") ?: element.selectFirst("a") ?: return@mapNotNull null
+                element.toManga(a.text().trim(), a.absUrl("href"))
+            }.distinctBy { it.id }
         }
+        return latestCache.drop((page - 1) * pageSize).take(pageSize)
     }
 
     private suspend fun parseSearchList(page: Int, query: String, order: SortOrder, filter: MangaListFilter): List<Manga> {
@@ -214,36 +229,65 @@ internal class Submanhwa(context: MangaLoaderContext) :
         )
     }
 
-    private fun parseChapters(doc: Document): List<MangaChapter> {
-        return doc.select(".chapters-grid [class^=chapter-card]").mapNotNull { element ->
-            val a = element.selectFirst("a.chapter-link") ?: return@mapNotNull null
+    // the series page shows a few rows; the rest come from its lista-capitulos endpoint
+    private suspend fun parseChapters(doc: Document): List<MangaChapter> {
+        val config = doc.select("script").firstNotNullOfOrNull { chapterListConfig.find(it.data())?.groupValues?.get(1) }
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val listUrl = config?.optString("url")?.toHttpUrlOrNull()
+            ?: return parseChapterRows(doc.select("#lc-list .lc-row"))
+        val rows = ArrayList<Element>()
+        var offset = 0
+        while (true) {
+            val url = listUrl.newBuilder()
+                .addQueryParameter("orden", "asc")
+                .addQueryParameter("offset", offset.toString())
+                .addQueryParameter("limit", CHAPTER_PAGE.toString())
+                .addQueryParameter("vol", config.optString("vol", "0"))
+                .addQueryParameter("dl", config.optString("dl", "0"))
+                .addQueryParameter("up", config.optString("up", "0"))
+                .build()
+            val json = webClient.httpGet(url).parseJson()
+            rows += Jsoup.parseBodyFragment(json.optString("html"), "https://$domain/").select(".lc-row")
+            val next = json.optInt("offset", offset)
+            if (!json.optBoolean("mas") || next <= offset || next >= json.optInt("total", next)) break
+            offset = next
+        }
+        return parseChapterRows(rows)
+    }
+
+    private fun parseChapterRows(rows: List<Element>): List<MangaChapter> {
+        return rows.mapNotNull { element ->
+            val a = element.selectFirst("a.lc-t") ?: return@mapNotNull null
             val name = a.text()
             val href = a.absUrl("href")
             if (href.isBlank()) return@mapNotNull null
+            val url = href.toRelativeUrl(domain)
 
-            val dateText = element.selectFirst(".ch-date")
+            val dateText = element.selectFirst(".lc-d")
                 ?.clone()
-                ?.apply { select(".ch-new").remove() }
+                ?.apply { select(".lc-tag").remove() }
                 ?.text()
                 ?.replace("🕒", "")
                 ?.replace(Regex("""\s+"""), " ")
                 ?.trim()
 
             val uploadDate = dateText?.takeIf { it.isNotBlank() }?.let(::parseDate) ?: 0L
-            val number = Regex("""\d+(\.\d+)?""").find(name)?.value?.toFloatOrNull() ?: 0f
+            val number = element.attr("data-num").toFloatOrNull()
+                ?: Regex("""\d+(\.\d+)?""").find(name)?.value?.toFloatOrNull()
+                ?: 0f
 
             MangaChapter(
-                id = generateUid(href),
+                id = legacyUid(url),
                 title = name,
                 number = number,
                 volume = 0,
-                url = href,
+                url = url,
                 uploadDate = uploadDate,
                 scanlator = null,
                 branch = null,
                 source = source,
             )
-        }.sortedBy { it.number }
+        }.distinctBy { it.id }.sortedBy { it.number }
     }
 
     private fun parseDate(text: String): Long {
@@ -279,10 +323,11 @@ internal class Submanhwa(context: MangaLoaderContext) :
 
     private fun Element.toManga(title: String, href: String): Manga? {
         if (title.isBlank() || href.isBlank()) return null
+        val url = href.toRelativeUrl(domain)
         return Manga(
-            id = generateUid(href),
-            url = href,
-            publicUrl = href,
+            id = legacyUid(url),
+            url = url,
+            publicUrl = url.toAbsoluteUrl(domain),
             title = title,
             coverUrl = selectFirst("img")?.absUrl("src"),
             altTitles = emptySet(),
@@ -295,5 +340,34 @@ internal class Submanhwa(context: MangaLoaderContext) :
         )
     }
 
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val segments = link.encodedPathSegments
+        if (segments.firstOrNull() != "serie" || segments.getOrNull(1).isNullOrBlank()) return null
+        val url = "/serie/${segments[1]}"
+        return getDetails(
+            Manga(
+                id = legacyUid(url),
+                title = "",
+                url = url,
+                publicUrl = url.toAbsoluteUrl(domain),
+                coverUrl = null,
+                altTitles = emptySet(),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
+    // ids were made from the absolute url; keep them
+    private fun legacyUid(url: String) = generateUid("https://submanhwa.com$url")
+
     override suspend fun getRelatedManga(seed: Manga): List<Manga> = emptyList()
+
+    private companion object {
+        const val CHAPTER_PAGE = 100
+    }
 }
