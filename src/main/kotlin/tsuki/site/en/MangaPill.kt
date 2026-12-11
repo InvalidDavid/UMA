@@ -76,22 +76,40 @@ internal class MangaPill(context: MangaLoaderContext):
             return fetchSearch(page, filter)
         }
         return when (order) {
-            SortOrder.POPULARITY -> fetchPopular()
-            SortOrder.UPDATED   -> fetchLatest()
-            else                -> fetchSearch(page, filter)
+            SortOrder.POPULARITY -> {
+                if (page == 1 || popularCache.isEmpty()) popularCache = fetchPopular()
+                popularCache.slice(page)
+            }
+            SortOrder.UPDATED -> {
+                if (page == 1 || latestCache.isEmpty()) latestCache = fetchLatest()
+                latestCache.slice(page)
+            }
+            else -> fetchSearch(page, filter)
         }
     }
+
+    // Trending and /chapters are single pages (?page= is ignored): page 1 fetches, later pages slice that fetch
+    @Volatile
+    private var popularCache: List<Manga> = emptyList()
+
+    @Volatile
+    private var latestCache: List<Manga> = emptyList()
+
+    private fun List<Manga>.slice(page: Int) = drop((page - 1) * pageSize).take(pageSize)
 
     private suspend fun fetchPopular(): List<Manga> {
         val doc = webClient.httpGet("https://$domain/").parseHtml()
         return doc.select("div:has(h4:contains(Trending)) > .grid > div:not([class])")
-            .map { latestUpdatesFromElement(it) }
+            .mapNotNull { latestUpdatesFromElement(it) }
+            .distinctBy { it.id }
     }
 
+    // one card per new chapter, so a title can appear several times
     private suspend fun fetchLatest(): List<Manga> {
         val doc = webClient.httpGet("https://$domain/chapters").parseHtml()
         return doc.select(".grid > div:not([class])")
-            .map { latestUpdatesFromElement(it) }
+            .mapNotNull { latestUpdatesFromElement(it) }
+            .distinctBy { it.id }
     }
 
     private suspend fun fetchSearch(page: Int, filter: MangaListFilter): List<Manga> {
@@ -122,30 +140,19 @@ internal class MangaPill(context: MangaLoaderContext):
                     })
                 }
                 filter.tags.forEach { tag ->
-                    addQueryParameter("genre", tag.key)
+                    // keys hold "+" for spaces; sent as-is it is encoded to %2B and matches nothing
+                    addQueryParameter("genre", tag.key.replace('+', ' '))
                 }
             }
             .build()
         val doc = webClient.httpGet(url).parseHtml()
         return doc.select(".grid > div:not([class])")
-            .map { latestUpdatesFromElement(it) }
+            .mapNotNull { latestUpdatesFromElement(it) }
+            .distinctBy { it.id }
     }
 
-    private fun latestUpdatesFromElement(element: org.jsoup.nodes.Element): Manga {
-        val a = element.selectFirst("a[href^='/manga/']") ?: return Manga(
-            id = generateUid(""),
-            url = "",
-            publicUrl = "",
-            title = "",
-            altTitles = emptySet(),
-            rating = RATING_UNKNOWN,
-            contentRating = null,
-            coverUrl = "",
-            tags = emptySet(),
-            state = null,
-            authors = emptySet(),
-            source = source,
-        )
+    private fun latestUpdatesFromElement(element: org.jsoup.nodes.Element): Manga? {
+        val a = element.selectFirst("a[href^='/manga/']") ?: return null
         val href = a.attr("href").removeSuffix("/")
         val title = element.selectFirst("div.line-clamp-2")?.text() ?: ""
         val img = element.selectFirst("img") ?: return Manga(
@@ -180,6 +187,8 @@ internal class MangaPill(context: MangaLoaderContext):
     }
 
 
+    private val groupRegex = Regex("""^Group (\d+)\s""")
+
     override suspend fun getDetails(manga: Manga): Manga {
         val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
         val cover = doc.selectFirst("div.container > div:first-child > div:first-child > img")
@@ -208,6 +217,8 @@ internal class MangaPill(context: MangaLoaderContext):
             val href = element.attrAsRelativeUrl("href")
             val rawTitle = element.text()
             val chapterNumber = rawTitle.substringAfter("Chapter ").toFloatOrNull() ?: 0f
+            // "Group 2 Chapter 6" is a second upload of the same chapters
+            val group = groupRegex.find(rawTitle)?.groupValues?.get(1)
 
             MangaChapter(
                 id = generateUid(href),
@@ -217,7 +228,7 @@ internal class MangaPill(context: MangaLoaderContext):
                 volume = 0,
                 scanlator = null,
                 uploadDate = 0,
-                branch = null,
+                branch = group?.let { "Group $it" },
                 source = source,
             )
         }.reversed()
