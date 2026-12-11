@@ -20,9 +20,11 @@ import tsuki.model.SortOrder
 import tsuki.model.Favicon
 import tsuki.model.Favicons
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
 import tsuki.util.parseJson
+import tsuki.util.toAbsoluteUrl
 
 import kotlinx.coroutines.Dispatchers
 import org.jsoup.nodes.Document
@@ -83,9 +85,11 @@ internal class AnimeSama(context: MangaLoaderContext) :
     }
 
     override val availableSortOrders: Set<SortOrder> = EnumSet.of(
-        SortOrder.POPULARITY,   // catalogue listing
+        SortOrder.ALPHABETICAL, // catalogue listing
         SortOrder.UPDATED       // latest additions on homepage
     )
+
+    override val defaultSortOrder: SortOrder = SortOrder.ALPHABETICAL
 
     override val filterCapabilities = MangaListFilterCapabilities(
         isSearchSupported = true,
@@ -111,24 +115,22 @@ internal class AnimeSama(context: MangaLoaderContext) :
             return fetchSearch(query, filter.tags.map { it.key }, page)
         }
         return when (order) {
-            SortOrder.UPDATED   -> fetchLatest()
-            else                -> fetchSearch("", filter.tags.map { it.key }, page)  // POPULARITY or any other
+            SortOrder.UPDATED   -> if (page > 1) emptyList() else fetchLatest()
+            else                -> fetchSearch("", filter.tags.map { it.key }, page)  // ALPHABETICAL or any other
         }
     }
 
     private suspend fun fetchMangaFromUrl(url: HttpUrl): List<Manga> {
-        val path = url.encodedPath.removeSuffix("/").substringBefore("/scan")
-        val mangaUrl = url.newBuilder().encodedPath("$path/").build()
-        val doc = webClient.httpGet(mangaUrl.toString(), getRequestHeaders()).parseHtml()
-        val manga = parseMangaDetails(doc, mangaUrl.toString())
-        return listOfNotNull(manga)
+        val path = catalogPath(url.encodedPath) ?: return emptyList()
+        val doc = webClient.httpGet("$baseUrl$path", getRequestHeaders()).parseHtml()
+        return listOf(parseMangaDetails(doc, mangaFor(path, "")))
     }
 
     private suspend fun fetchLatest(): List<Manga> {
         val doc = webClient.httpGet(baseUrl, getRequestHeaders()).parseHtml()
         return doc.select("div#containerAjoutsScans > div").mapNotNull { el ->
-            parseCardElement(el, removeSuffix = "scan/vf/")
-        }
+            parseCardElement(el)
+        }.distinctBy { it.id }
     }
 
     private suspend fun fetchSearch(query: String, genreIds: List<String>, page: Int): List<Manga> {
@@ -138,72 +140,73 @@ internal class AnimeSama(context: MangaLoaderContext) :
         if (query.isNotEmpty()) urlBuilder.addQueryParameter("search", query)
         genreIds.forEach { urlBuilder.addQueryParameter("genre[]", it) }
         val doc = webClient.httpGet(urlBuilder.build().toString(), getRequestHeaders()).parseHtml()
+        val servedPage = doc.selectFirst(".pagi-actuelle")?.text()?.trim()?.toIntOrNull() ?: 1
+        if (servedPage != page) return emptyList()
         return doc.select("div#list_catalog > div").mapNotNull { el -> parseCardElement(el) }
     }
 
-    private fun proxyImage(originalUrl: String?, width: Int = 480): String? {
-        if (originalUrl.isNullOrBlank()) return null
-        val encoded = URLEncoder.encode(originalUrl, "UTF-8")
-        return "https://wsrv.nl/?url=$encoded&w=$width"
+    private fun catalogPath(url: String): String? {
+        val slug = CATALOGUE_REGEX.find(url)?.groupValues?.get(1) ?: return null
+        return "/catalogue/$slug/"
     }
 
-    private fun parseCardElement(el: Element, removeSuffix: String = ""): Manga? {
-        val a = el.selectFirst("a") ?: return null
-        val rawUrl = a.absUrl("href")
-        val url = if (removeSuffix.isNotEmpty()) rawUrl.removeSuffix(removeSuffix) else rawUrl
-        val title = el.selectFirst("h2.card-title")?.text() ?: return null
-        val cover = proxyImage(el.selectFirst("img")?.absUrl("src"))
-        return Manga(
-            id = generateUid(url),
-            url = url,
-            publicUrl = url,
-            title = title,
-            coverUrl = cover,
-            altTitles = emptySet(),
-            rating = RATING_UNKNOWN,
-            contentRating = null,
-            tags = emptySet(),
-            state = null,
-            authors = emptySet(),
-            source = source
-        )
+    private fun mangaFor(path: String, title: String, coverUrl: String? = null) = Manga(
+        id = generateUid("$baseUrl$path"),
+        url = path,
+        publicUrl = "$baseUrl$path",
+        title = title,
+        coverUrl = coverUrl,
+        altTitles = emptySet(),
+        rating = RATING_UNKNOWN,
+        contentRating = null,
+        tags = emptySet(),
+        state = null,
+        authors = emptySet(),
+        source = source
+    )
+
+    private fun parseCardElement(el: Element): Manga? {
+        val path = catalogPath(el.attr("data-url").ifEmpty { el.selectFirst("a[href]")?.attr("href").orEmpty() })
+            ?: return null
+        val title = (el.selectFirst("h3.as-carte-titre")?.text() ?: el.attr("data-nom")).trim()
+        if (title.isEmpty()) return null
+        return mangaFor(path, title, el.selectFirst("img")?.absUrl("src")?.ifEmpty { null })
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val doc = webClient.httpGet(manga.url, getRequestHeaders()).parseHtml()
-        val detailedManga = parseMangaDetails(doc, manga.url) ?: manga
-        val chapters = fetchChapters(doc, manga.url)
-        return detailedManga.copy(chapters = chapters)
+        val mangaUrl = manga.url.toAbsoluteUrl(domain)
+        val doc = webClient.httpGet(mangaUrl, getRequestHeaders()).parseHtml()
+        val chapters = fetchChapters(doc, mangaUrl)
+        return parseMangaDetails(doc, manga).copy(chapters = chapters)
     }
 
-    private fun parseMangaDetails(doc: Document, url: String): Manga? {
-        val title = doc.selectFirst("div.my-2 h1")?.text() ?: return null
-        val cover = proxyImage(doc.selectFirst("img#coverOeuvre")?.absUrl("src"))
-        val author = doc.selectFirst("span.info-lbl:contains(Créateur) + span.info-val")?.text()
-        val statusText = doc.selectFirst("span.info-lbl:contains(État) + span.info-val")?.text()
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        if (link.host != domain) return null
+        val path = catalogPath(link.encodedPath) ?: return null
+        return getDetails(mangaFor(path, ""))
+    }
+
+    private fun parseMangaDetails(doc: Document, manga: Manga): Manga {
+        val title = doc.selectFirst("h1#titreOeuvre")?.text()?.trim()
+        val cover = doc.selectFirst("div.oe-affiche img")?.absUrl("src")?.ifEmpty { null }
+        val author = doc.selectFirst("dt:containsOwn(Créateur) + dd")?.text()
+        val statusText = doc.selectFirst("dt:containsOwn(Statut) + dd")?.text()?.trim()
         val state = when (statusText?.lowercase()) {
             "en cours" -> MangaState.ONGOING
             "terminé" -> MangaState.FINISHED
             else -> null
         }
         val description = doc.selectFirst("p#synopsisText")?.text()
-        val genres = doc.select("span.genre-pill").map { it.text() }.toSet()
-        val tags = genres.map { MangaTag(it.lowercase(), it, source) }.toSet()
+        val tags = doc.select(".oe-genres a.genre-pill").map { it.text().trim() }.filter { it.isNotEmpty() }
+            .map { MangaTag(title = it, key = it, source = source) }.toSet()
 
-        return Manga(
-            id = generateUid(url),
-            url = url,
-            publicUrl = url,
-            title = title,
-            coverUrl = cover,
-            altTitles = emptySet(),
-            rating = RATING_UNKNOWN,
-            contentRating = null,
+        return manga.copy(
+            title = if (title.isNullOrEmpty()) manga.title else title,
+            coverUrl = cover ?: manga.coverUrl,
             tags = tags,
             state = state,
             authors = setOfNotNull(author),
             description = description,
-            source = source
         )
     }
 
@@ -342,6 +345,7 @@ internal class AnimeSama(context: MangaLoaderContext) :
         private val SCAN_PANEL_REGEX = """panneauScan\("(.+?)", "(.+?)"\)""".toRegex()
         private val CREATE_LIST_REGEX = """creerListe\((\d+,\s*\d+)\)""".toRegex()
         private val NEW_SP_REGEX = """newSP\((\d+(\.\d+)?|"(.*?)")\)""".toRegex()
+        private val CATALOGUE_REGEX = """/catalogue/([^/?#]+)""".toRegex()
         private val SCANS_REGEX = """(Scans|\(|\))""".toRegex()
     }
 }
