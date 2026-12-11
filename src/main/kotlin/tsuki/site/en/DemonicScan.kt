@@ -17,7 +17,9 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.attrAsAbsoluteUrlOrNull
+import tsuki.util.attrAsRelativeUrl
 import tsuki.util.extractChapterNumber
 import tsuki.util.generateUid
 import tsuki.util.mapChapters
@@ -26,9 +28,11 @@ import tsuki.util.parseHtml
 import tsuki.util.parseSafe
 import tsuki.util.requireSrc
 import tsuki.util.textOrNull
+import tsuki.util.toAbsoluteUrl
 import tsuki.util.toTitleCase
 
 import androidx.collection.arraySetOf
+import okhttp3.HttpUrl
 import org.jsoup.nodes.Element
 import java.text.SimpleDateFormat
 import java.util.EnumSet
@@ -121,15 +125,14 @@ internal class DemonicScans(context: MangaLoaderContext) :
     private fun parseNewestManga(element: Element): Manga {
         val info = element.selectFirst("div.updates-element-info")!!
         val anchor = info.selectFirst("a")!!
-        val href = anchor.attr("href").let {
-            if (it.startsWith("http", ignoreCase = true)) it else "https://$domain${if (it.startsWith("/")) it else "/$it"}"
-        }
+        val href = anchor.attrAsRelativeUrl("href")
         return Manga(
-            id = generateUid(href),
-            title = anchor.ownText(),
+            id = legacyUid(href),
+            // the card text is truncated
+            title = anchor.attr("title").ifBlank { anchor.ownText() },
             altTitles = emptySet(),
             url = href,
-            publicUrl = href,
+            publicUrl = href.toAbsoluteUrl(domain),
             rating = RATING_UNKNOWN,
             contentRating = null,
             coverUrl = element.selectFirst("div.thumb img")?.attr("src")?.let { url ->
@@ -144,18 +147,16 @@ internal class DemonicScans(context: MangaLoaderContext) :
 
     private fun parseNormalManga(element: Element, hasQuery: Boolean): Manga {
         val anchor = if (hasQuery) element else element.selectFirst("a")!!
-        val href = anchor.attr("href").let {
-            if (it.startsWith("http", ignoreCase = true)) it else "https://$domain${if (it.startsWith("/")) it else "/$it"}"
-        }
+        val href = anchor.attrAsRelativeUrl("href")
         return Manga(
-            id = generateUid(href),
+            id = legacyUid(href),
             title = if (hasQuery)
                 element.selectFirst("div.seach-right > div")?.text().orEmpty()
             else
                 element.selectFirst("h1")?.ownText().orEmpty(),
             altTitles = emptySet(),
             url = href,
-            publicUrl = href,
+            publicUrl = href.toAbsoluteUrl(domain),
             rating = RATING_UNKNOWN,
             contentRating = null,
             coverUrl = anchor.selectFirst("img")?.attr("src")?.let { url ->
@@ -169,7 +170,7 @@ internal class DemonicScans(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val doc = webClient.httpGet(manga.url).parseHtml()
+        val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
         val info = doc.selectFirst("div#manga-info-container")
         val title = info?.selectFirst("h1.big-fat-titles")?.ownText().orEmpty()
         val thumbnail = info?.selectFirst("div#manga-page img")?.attrAsAbsoluteUrlOrNull("src")
@@ -185,13 +186,11 @@ internal class DemonicScans(context: MangaLoaderContext) :
 
         val chapters = doc.select("div#chapters-list a.chplinks").mapChapters(reversed = true) { _, el ->
             val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.ENGLISH)
-            val href = el.attr("href").let {
-                if (it.startsWith("http")) it else "https://$domain${if (it.startsWith("/")) it else "/$it"}"
-            }
+            val href = el.attrAsRelativeUrl("href")
             val date = el.selectFirst("span")?.text()
 
             MangaChapter(
-                id = generateUid(href),
+                id = legacyUid(href),
                 title = el.ownText(),
                 number = el.ownText().extractChapterNumber(),
                 volume = 0,
@@ -217,7 +216,7 @@ internal class DemonicScans(context: MangaLoaderContext) :
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val doc = webClient.httpGet(chapter.url).parseHtml()
+        val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
         return doc.select("div > img.imgholder").map {
             val url = it.requireSrc()
             MangaPage(
@@ -228,6 +227,30 @@ internal class DemonicScans(context: MangaLoaderContext) :
             )
         }
     }
+
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        if (link.pathSegments.firstOrNull() != "manga" || link.pathSegments.getOrNull(1).isNullOrBlank()) return null
+        val href = link.encodedPath
+        return getDetails(
+            Manga(
+                id = legacyUid(href),
+                title = "",
+                altTitles = emptySet(),
+                url = href,
+                publicUrl = href.toAbsoluteUrl(domain),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                coverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
+    // ids were made from the absolute url; keep them
+    private fun legacyUid(href: String) = generateUid("https://demonicscans.org$href")
 
     private fun fetchTags() = arraySetOf(
         MangaTag("Action", "1", source),
