@@ -246,10 +246,12 @@ internal class MadaraDex(context: MangaLoaderContext) :
 
 
         if (images.isEmpty()) {
-            throw ParseException(
-                "No images found, try to log in",
-                fullUrl
-            )
+            val message = if (doc.selectFirst("img[data-mdx-chapter-claim]") != null) {
+                "This site only shows chapter images after a browser security check, open the chapter in the browser to read it"
+            } else {
+                "No images found"
+            }
+            throw ParseException(message, fullUrl)
         }
 
 
