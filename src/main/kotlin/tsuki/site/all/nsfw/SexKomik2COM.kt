@@ -19,9 +19,13 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
+import tsuki.util.toAbsoluteUrl
+import tsuki.util.toRelativeUrl
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import org.json.JSONArray
@@ -171,7 +175,7 @@ class SexKomik2COM(context: MangaLoaderContext) :
             id = generateUid(href),
             title = title,
             altTitles = emptySet(),
-            url = href,
+            url = href.toRelativeUrl(domain),
             publicUrl = href,
             rating = RATING_UNKNOWN,
             contentRating = ContentRating.ADULT,
@@ -193,7 +197,8 @@ class SexKomik2COM(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val doc = webClient.httpGet(manga.url).parseHtml()
+        val fullUrl = manga.url.toAbsoluteUrl(domain)
+        val doc = webClient.httpGet(fullUrl).parseHtml()
 
         val title = doc.selectFirst(".info_box h1 a")?.text()?.trim()
             ?: doc.selectFirst("h1")?.text()?.trim()
@@ -228,7 +233,7 @@ class SexKomik2COM(context: MangaLoaderContext) :
 
         val chapters = listOf(
             MangaChapter(
-                id = generateUid(manga.url),
+                id = generateUid(fullUrl),
                 url = manga.url,
                 title = title,
                 number = 1f,
@@ -251,7 +256,7 @@ class SexKomik2COM(context: MangaLoaderContext) :
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val doc = webClient.httpGet(chapter.url).parseHtml()
+        val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
 
         val fancyboxLinks = doc.select("#comix_pages_ul li a.fancybox[href]")
         if (fancyboxLinks.isNotEmpty()) {
@@ -294,6 +299,28 @@ class SexKomik2COM(context: MangaLoaderContext) :
             }
         }
         return emptyList()
+    }
+
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        if (link.host != domain || link.pathSegments.firstOrNull()?.startsWith("comicsx") != true) return null
+        val path = link.encodedPath
+        val url = "https://$domain$path"
+        return getDetails(
+            Manga(
+                id = generateUid(url),
+                title = "",
+                altTitles = emptySet(),
+                url = path,
+                publicUrl = url,
+                rating = RATING_UNKNOWN,
+                contentRating = ContentRating.ADULT,
+                coverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
     }
 
     override suspend fun getRelatedManga(seed: Manga): List<Manga> {
