@@ -23,6 +23,9 @@ import tsuki.util.toTitleCase
 internal class Cocomic(context: MangaLoaderContext) :
     MadaraParser(context, MangaParserSource.COCOMIC, "cocomic.co") {
 
+    override val selectDesc = "div.asura-synopsis-content"
+    override val selectGenre = "div.asura-genres-row a.asura-genre-tag"
+
     override suspend fun fetchAvailableTags(): Set<MangaTag> {
         val doc = webClient.httpGet("https://$domain/").parseHtml()
         return doc.select("a.genre-cloud-tag").mapNotNullToSet { a ->
