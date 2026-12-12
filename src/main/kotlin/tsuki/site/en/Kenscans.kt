@@ -8,6 +8,7 @@ import tsuki.model.RATING_UNKNOWN
 import tsuki.model.Manga
 import tsuki.model.MangaParserSource
 import tsuki.model.MangaTag
+import tsuki.model.SortOrder
 
 import tsuki.util.attrAsRelativeUrl
 import tsuki.util.generateUid
@@ -20,6 +21,7 @@ import tsuki.util.toAbsoluteUrl
 import tsuki.util.toTitleCase
 
 import org.jsoup.nodes.Document
+import java.util.EnumSet
 
 @MangaSourceParser("KENSCANS", "Kenscans", "en")
 internal class Kenscans(context: MangaLoaderContext) :
@@ -27,6 +29,14 @@ internal class Kenscans(context: MangaLoaderContext) :
 
     override val withoutAjax = true
     override val selectChapter = "li.wp-manga-chapter:not(.kvp-row--locked)"
+
+    override val availableSortOrders: Set<SortOrder> = EnumSet.of(
+        SortOrder.UPDATED,
+        SortOrder.POPULARITY,
+        SortOrder.NEWEST,
+        SortOrder.ALPHABETICAL,
+        SortOrder.RELEVANCE,
+    )
 
     override suspend fun fetchAvailableTags(): Set<MangaTag> {
         val doc = webClient.httpGet("https://$domain/?s=&post_type=wp-manga").parseHtml()
