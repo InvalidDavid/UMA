@@ -6,12 +6,26 @@ import tsuki.parsers.MadaraParser
 
 import tsuki.model.MangaParserSource
 import tsuki.model.MangaTag
+import tsuki.model.SortOrder
 
 import androidx.collection.arraySetOf
+import java.util.EnumSet
 
 @MangaSourceParser("KOKOMANGAS", "KokoMangas", "en")
 internal class KokoMangas(context: MangaLoaderContext) :
     MadaraParser(context, MangaParserSource.KOKOMANGAS, "kokomangas.com") {
+
+    override val availableSortOrders: Set<SortOrder> = EnumSet.of(
+        SortOrder.UPDATED,
+        SortOrder.UPDATED_ASC,
+        SortOrder.POPULARITY,
+        SortOrder.POPULARITY_ASC,
+        SortOrder.NEWEST,
+        SortOrder.NEWEST_ASC,
+        SortOrder.ALPHABETICAL,
+        SortOrder.ALPHABETICAL_DESC,
+        SortOrder.RELEVANCE,
+    )
 
     override suspend fun fetchAvailableTags(): Set<MangaTag> = arraySetOf(
         MangaTag("Action", "action", source),
