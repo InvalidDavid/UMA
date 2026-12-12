@@ -869,8 +869,10 @@ internal class NHentaiParser(context: MangaLoaderContext) :
             }
             filter.tags.forEach { tag ->
                 if (isNotEmpty()) append(" ")
-                append("tag:\"")
-                append(tag.key)
+                val type = tag.key.substringBefore(':', "")
+                if (type.isNotEmpty()) append(type).append(':')
+                append("\"")
+                append(tag.key.substringAfter(':'))
                 append("\"")
             }
             if (lang != null) {
