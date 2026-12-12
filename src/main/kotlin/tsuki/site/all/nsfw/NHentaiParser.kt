@@ -1044,7 +1044,7 @@ internal class NHentaiParser(context: MangaLoaderContext) :
             rating = RATING_UNKNOWN,
             contentRating = ContentRating.ADULT,
             coverUrl = "$thumbServer/$coverPath",
-            largeCoverUrl = "$imageServer/$coverPath",
+            largeCoverUrl = "$thumbServer/$coverPath",
             tags = tags,
             state = null,
             authors = setOfNotNull(author.ifBlank { null }),
