@@ -13,7 +13,7 @@ import org.jsoup.nodes.Element
 
 @MangaSourceParser("MADARASCANS", "Madara Scans", "en")
 internal class MadaraScans(context: MangaLoaderContext) :
-    MangaThemesia(context, MangaParserSource.MADARASCANS, "madarascans.net") {
+    MangaThemesia(context, MangaParserSource.MADARASCANS, "madarascans.net", pageSize = 30) {
     override val mangaDirectory = "series"
 
     override suspend fun fetchGenres(): Set<MangaTag> =
