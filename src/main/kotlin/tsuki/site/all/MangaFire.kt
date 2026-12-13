@@ -140,7 +140,7 @@ internal abstract class MangaFireParser(
     context: MangaLoaderContext,
     source: MangaParserSource,
     private val siteLang: String,
-) : PagedMangaParser(context, source, 30), Interceptor, MangaParserAuthProvider {
+) : PagedMangaParser(context, source, 50), Interceptor, MangaParserAuthProvider {
 
     override val configKeyDomain = ConfigKey.Domain("mangafire.to")
 
@@ -291,7 +291,7 @@ internal abstract class MangaFireParser(
             .host(domain)
             .addPathSegments("api/titles")
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("limit", "50")
+            .addQueryParameter("limit", pageSize.toString())
             .addQueryParameter("languages[]", siteLang)
 
         if (!filter.query.isNullOrBlank()) {
