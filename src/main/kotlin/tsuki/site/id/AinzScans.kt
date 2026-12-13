@@ -201,7 +201,7 @@ internal class AinzScans(context: MangaLoaderContext) :
                     url = relativeUrl,
                     publicUrl = "https://$domain$relativeUrl",
                     title = item.optString("series_title").ifEmpty { slug },
-                    coverUrl = item.optString("poster_image_url").nullIfEmpty(),
+                    coverUrl = item.optString("poster_image_url").nullIfEmpty()?.let(::onSiteDomain),
                     rating = RATING_UNKNOWN,
                     contentRating = ContentRating.SAFE,
                     tags = emptySet(),
@@ -225,7 +225,7 @@ internal class AinzScans(context: MangaLoaderContext) :
                 val slug = item.optString("slug").ifEmpty { continue }
                 val relativeUrl = "/comic/$slug"
                 val title = item.optString("title").ifEmpty { slug }
-                val cover = item.optString("poster_image_url").nullIfEmpty()
+                val cover = item.optString("poster_image_url").nullIfEmpty()?.let(::onSiteDomain)
                 result.add(
                     Manga(
                         id = generateUid(relativeUrl),
@@ -350,6 +350,14 @@ internal class AinzScans(context: MangaLoaderContext) :
         } catch (_: Exception) {
             return emptyList()
         }
+    }
+
+    // The API hands out uploads on adminv2.ainzscans01.com, which refuses the site's own Referer;
+    // the site serves the same /api/uploads/ paths itself.
+    private fun onSiteDomain(url: String): String {
+        val httpUrl = url.toHttpUrlOrNull() ?: return url
+        if (!httpUrl.encodedPath.startsWith("/api/uploads/")) return url
+        return httpUrl.newBuilder().host(domain).build().toString()
     }
 
     private fun fixImageUrl(url: String): String {
