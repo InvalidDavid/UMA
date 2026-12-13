@@ -140,7 +140,7 @@ internal class DemonicScans(context: MangaLoaderContext) :
             title = if (hasQuery)
                 element.selectFirst("div.seach-right > div")?.text().orEmpty()
             else
-                element.selectFirst("h1")?.ownText().orEmpty(),
+                anchor.attr("title").ifBlank { element.selectFirst("h1")?.ownText().orEmpty() },
             altTitles = emptySet(),
             url = href,
             publicUrl = href.toAbsoluteUrl(domain),
