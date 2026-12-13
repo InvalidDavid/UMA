@@ -15,7 +15,7 @@ import org.jsoup.nodes.Document
 
 @MangaSourceParser("MANHWAHUB", "ManhwaHub", "en", ContentType.HENTAI)
 internal class ManhwaHub(context: MangaLoaderContext) :
-    MadaraParser(context, MangaParserSource.MANHWAHUB, "manhwahub.to") {
+    MadaraParser(context, MangaParserSource.MANHWAHUB, "manhwahub.to", pageSize = 18) {
     override val listUrl = "manhwa/"
     override val tagPrefix = "genre/"
     override val datePattern = "dd MMM yy"
