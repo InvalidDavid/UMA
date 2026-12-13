@@ -13,7 +13,7 @@ import org.jsoup.nodes.Element
 
 @MangaSourceParser("VIOLETSCANS", "Violet Scans", "en")
 internal class VioletScans(context: MangaLoaderContext) :
-    MangaThemesia(context, MangaParserSource.VIOLETSCANS, "violetmanga.com") {
+    MangaThemesia(context, MangaParserSource.VIOLETSCANS, "violetmanga.com", pageSize = 30) {
     override val mangaDirectory = "comics"
 
     override suspend fun fetchGenres(): Set<MangaTag> =
