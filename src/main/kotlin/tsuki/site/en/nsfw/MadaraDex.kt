@@ -45,7 +45,7 @@ private const val F_URL = "fullUrl="
 
 @MangaSourceParser("MADARADEX", "MadaraDex", "en", ContentType.HENTAI)
 internal class MadaraDex(context: MangaLoaderContext) :
-    MadaraParser(context, MangaParserSource.MADARADEX, "madaradex.org") {
+    MadaraParser(context, MangaParserSource.MADARADEX, "madaradex.org", pageSize = 24) {
 
     init {
         context.cookieJar.insertCookies(domain, "wpmanga-adault=1")
