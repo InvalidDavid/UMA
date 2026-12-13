@@ -8,4 +8,4 @@ import tsuki.model.MangaParserSource
 
 @MangaSourceParser("MANHUANEXT", "ManhuaNext", "en")
 internal class ManhuaNext(context: MangaLoaderContext) :
-    MadaraParser(context, MangaParserSource.MANHUANEXT, "manhuanext.com")
+    MadaraParser(context, MangaParserSource.MANHUANEXT, "manhuanext.com", pageSize = 16)
