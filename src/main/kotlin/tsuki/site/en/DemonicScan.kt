@@ -40,14 +40,14 @@ import java.util.Locale
 
 @MangaSourceParser("DEMONICSCANS", "DemonicScans", "en")
 internal class DemonicScans(context: MangaLoaderContext) :
-    PagedMangaParser(context, MangaParserSource.DEMONICSCANS, 25) {
+    PagedMangaParser(context, MangaParserSource.DEMONICSCANS, 56) {
 
     override val configKeyDomain = ConfigKey.Domain("demonicscans.org")
 
     override val availableSortOrders: Set<SortOrder> = EnumSet.of(
         SortOrder.NEWEST,
         SortOrder.ALPHABETICAL,
-        SortOrder.ALPHABETICAL_DESC
+        SortOrder.POPULARITY,
     )
 
     override val filterCapabilities: MangaListFilterCapabilities
@@ -65,7 +65,6 @@ internal class DemonicScans(context: MangaLoaderContext) :
         val hasQuery = !filter.query.isNullOrEmpty()
         val isNewest = order == SortOrder.NEWEST && !hasQuery && filter.tags.isEmpty()
         val isAlpha = order == SortOrder.ALPHABETICAL && !hasQuery && filter.tags.isEmpty()
-        val isAlphaDesc = order == SortOrder.ALPHABETICAL_DESC && !hasQuery && filter.tags.isEmpty()
         val url = when {
             hasQuery -> "https://$domain/search.php?manga=" + (filter.query ?: "")
             isNewest -> "https://$domain/lastupdates.php?list=$page"
@@ -74,18 +73,6 @@ internal class DemonicScans(context: MangaLoaderContext) :
                 append("?list=$page")
                 append("&status=all")
                 append("&orderby=NAME ASC")
-                if (filter.tags.isNotEmpty()) {
-                    filter.tags.forEach { tag ->
-                        append("&genre[]=")
-                        append(tag.key)
-                    }
-                }
-            }
-            isAlphaDesc -> buildString {
-                append("https://$domain/advanced.php")
-                append("?list=$page")
-                append("&status=all")
-                append("&orderby=NAME DESC")
                 if (filter.tags.isNotEmpty()) {
                     filter.tags.forEach { tag ->
                         append("&genre[]=")
