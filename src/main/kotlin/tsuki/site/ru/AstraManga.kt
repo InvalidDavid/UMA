@@ -33,7 +33,7 @@ import java.util.TimeZone
 
 @MangaSourceParser("ASTRAMANGA", "AstraManga", "ru")
 internal class AstraManga(context: MangaLoaderContext) :
-    PagedMangaParser(context, MangaParserSource.ASTRAMANGA, pageSize = 24) {
+    PagedMangaParser(context, MangaParserSource.ASTRAMANGA, pageSize = 30) {
 
     override val configKeyDomain = ConfigKey.Domain("astramanga.org")
 
@@ -98,7 +98,7 @@ internal class AstraManga(context: MangaLoaderContext) :
     private fun buildSearchUrl(page: Int, order: SortOrder, filter: MangaListFilter): String {
         return "$apiUrl/search".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("size", "30")
+            .addQueryParameter("size", pageSize.toString())
             .apply {
                 filter.query?.trim()?.takeIf { it.isNotEmpty() }?.let {
                     addQueryParameter("q", it)
