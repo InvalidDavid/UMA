@@ -41,7 +41,7 @@ import kotlin.collections.toSet
 internal class AinzScans(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.AINZSCANS, pageSize = 20) {
 
-    override val configKeyDomain = ConfigKey.Domain("v3.ainzscans01.com")
+    override val configKeyDomain = ConfigKey.Domain("v1.ainzscans.uk")
 
     private val apiBase = "https://api.ainzscans01.com/api"
 
