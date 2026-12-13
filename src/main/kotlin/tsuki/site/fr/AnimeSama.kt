@@ -48,7 +48,7 @@ import java.net.URLEncoder
 internal class AnimeSama(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.ANIMESAMA, pageSize = 48) {
 
-    override val configKeyDomain = ConfigKey.Domain("anime-sama.to")
+    override val configKeyDomain = ConfigKey.Domain("anime-sama.tv")
     private val baseUrl = "https://$domain"
 
     override suspend fun getFavicons(): Favicons {
