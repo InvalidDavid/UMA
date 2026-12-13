@@ -11,7 +11,7 @@ import tsuki.util.toTitleCase
 
 @MangaSourceParser("EVASCANS", "Eva Scans", "en")
 internal class EvaScans(context: MangaLoaderContext) :
-    MangaThemesia(context, MangaParserSource.EVASCANS, "evascans.net") {
+    MangaThemesia(context, MangaParserSource.EVASCANS, "evascans.net", pageSize = 40) {
     override val mangaDirectory = "series"
 
     override suspend fun fetchGenres(): Set<MangaTag> =
