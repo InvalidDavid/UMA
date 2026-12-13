@@ -234,6 +234,7 @@ internal class MangaPill(context: MangaLoaderContext):
         }.reversed()
 
         return manga.copy(
+            title = doc.selectFirst("div.container h1")?.text()?.nullIfEmpty() ?: manga.title,
             coverUrl = cover ?: manga.coverUrl,
             altTitles = altTitle?.let { setOf(it) } ?: emptySet(),
             description = description.nullIfEmpty(),
