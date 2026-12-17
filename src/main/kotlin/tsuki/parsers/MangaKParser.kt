@@ -337,13 +337,18 @@ internal abstract class MangaKParser(
         val doc = webClient.httpGet("https://$domain${chapter.url}").parseHtml()
         val raw = doc.selectFirst("script#__NEXT_DATA__")?.data()
             ?: throw ParseException("Cannot find chapter data", chapter.url)
-        val images = JSONObject(raw)
+        val chapterJson = JSONObject(raw)
             .getJSONObject("props")
             .getJSONObject("pageProps")
             .getJSONObject("initialChapter")
-            .getJSONArray("images")
-        return (0 until images.length()).map { i ->
-            val imageUrl = images.getString(i)
+        // "pages" holds objects with a url; older builds sent "images" as plain urls
+        val pages = chapterJson.optJSONArray("pages")
+        val urls = if (pages != null) {
+            (0 until pages.length()).map { pages.getJSONObject(it).getString("url") }
+        } else {
+            chapterJson.getJSONArray("images").let { arr -> (0 until arr.length()).map { arr.getString(it) } }
+        }
+        return urls.map { imageUrl ->
             MangaPage(
                 id = generateUid(imageUrl),
                 url = imageUrl,
