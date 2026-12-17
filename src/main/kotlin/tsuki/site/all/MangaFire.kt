@@ -416,11 +416,7 @@ internal abstract class MangaFireParser(
                     val hid = obj.getString("id")
                     val title = obj.getString("title")
                     val slug = obj.optString("slug").nullIfEmpty()
-                    val poster = obj.optJSONObject("poster")
-                    val cover = poster?.optString("large")
-                        ?: poster?.optString("medium")
-                        ?: poster?.optString("small")
-                        ?: ""
+                    val cover = posterUrl(obj.optJSONObject("poster"))
 
                     val urlPath = obj.optString("url").nullIfEmpty()
                         ?: "/title/$hid${slug?.let { "-$it" } ?: ""}"
@@ -478,10 +474,7 @@ internal abstract class MangaFireParser(
                 val chaptersDeferred = async { fetchChapters(hid, hasVolumes) }
 
                 val title = data.getString("title")
-                val poster = data.optJSONObject("poster")
-                val cover = poster?.optString("large")
-                    ?: poster?.optString("medium")
-                    ?: poster?.optString("small")
+                val cover = posterUrl(data.optJSONObject("poster"))
                 val synopsisHtml = data.optString("synopsis_html").nullIfEmpty()
                 val status = data.optString("status").nullIfEmpty()
                 val type = data.optString("type").nullIfEmpty()
@@ -744,6 +737,12 @@ internal abstract class MangaFireParser(
     override val authUrl: String get() = "https://$domain"
     override suspend fun isAuthorized(): Boolean = true
     override suspend fun getUsername(): String = ""
+
+    private fun posterUrl(poster: org.json.JSONObject?): String? = poster?.let {
+        listOf("large", "medium", "small").firstNotNullOfOrNull { size ->
+            it.optString(size).takeIf { url -> url.startsWith("http") }
+        }
+    }
 
     private fun extractHid(url: String): String {
         val lastPart = url.removeSuffix("/").substringAfterLast("/")
