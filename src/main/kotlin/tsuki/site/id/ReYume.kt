@@ -25,6 +25,7 @@ import tsuki.util.json.asTypedList
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.text.SimpleDateFormat
 import kotlin.collections.dropLast
@@ -179,7 +180,20 @@ internal class ReYume(context: MangaLoaderContext) :
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
+        val chapterUrl = chapter.url.toAbsoluteUrl(domain)
+        val doc = webClient.httpGet(chapterUrl).parseHtml()
+        // the theme now keeps the chapter's images as html text in a hidden textarea and renders them with script
+        val raw = doc.selectFirst("textarea#zeist-raw-data")?.text()
+        if (!raw.isNullOrBlank()) {
+            return Jsoup.parseBodyFragment(raw, chapterUrl).select(".separator img").map { img ->
+                MangaPage(
+                    id = generateUid(img.requireSrc()),
+                    url = img.requireSrc(),
+                    preview = null,
+                    source = source,
+                )
+            }
+        }
         return doc.select(selectPage)
             .filter { el -> el.parents().any { it.className().contains("separator") } }
             .map { img ->
