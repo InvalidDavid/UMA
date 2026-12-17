@@ -57,7 +57,7 @@ internal class WeebCentral(context: MangaLoaderContext) : AbstractMangaParser(co
     override val webClient by lazy {
         OkHttpWebClient(
             context.httpClient.newBuilder()
-                .rateLimit(1, 2.seconds)
+                .rateLimit(5, 15.seconds)
                 .build(),
             source,
         )
