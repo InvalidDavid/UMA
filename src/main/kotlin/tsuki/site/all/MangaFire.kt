@@ -23,6 +23,8 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.decrypt.Bytes
+import tsuki.util.decrypt.Bytes.decodeHex
 import tsuki.util.generateUid
 import tsuki.util.parseJson
 import tsuki.util.nullIfEmpty
@@ -40,14 +42,8 @@ import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Builder
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
-import okio.ByteString.Companion.decodeHex
-import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
 import java.util.zip.Inflater
-import javax.crypto.Cipher
-import javax.crypto.Mac
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 internal class VrfSigner {
     @Volatile
@@ -104,10 +100,8 @@ internal class VrfSigner {
         val nowSeconds = (System.currentTimeMillis() / 1000L) + clockOffsetSeconds
         val bucket = (nowSeconds / TIME_STEP_SECONDS).toString(36)
         val payload = "$bucket\n$pathAndQuery"
-        val mac = Mac.getInstance("HmacSHA256").apply {
-            init(HMAC_KEY_SPEC)
-        }.doFinal(payload.toByteArray(Charsets.UTF_8))
-        val macToken = mac.toByteString(0, MAC_BYTE_LENGTH).base64Url().trimEnd('=')
+        val mac = Bytes.hmac(HMAC_KEY, payload.toByteArray(Charsets.UTF_8))
+        val macToken = Bytes.toBase64Url(mac.copyOf(MAC_BYTE_LENGTH))
         return "$KEY_ID.$bucket.$macToken"
     }
 
@@ -115,10 +109,7 @@ internal class VrfSigner {
         private const val KEY_ID = "utl"
         private const val TIME_STEP_SECONDS = 600L
         private const val MAC_BYTE_LENGTH = 12
-        private val HMAC_KEY_SPEC = SecretKeySpec(
-            "094a0f89c9824dc1c39867de5ad376c0173f4f48554d3bed808732de70132e96".decodeHex().toByteArray(),
-            "HmacSHA256",
-        )
+        private val HMAC_KEY = "094a0f89c9824dc1c39867de5ad376c0173f4f48554d3bed808732de70132e96".decodeHex()
     }
 }
 
@@ -136,10 +127,9 @@ internal class ResponseDecryptInterceptor : Interceptor {
                 .build()
         }
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, AES_KEY_SPEC, GCMParameterSpec(GCM_TAG_BIT_LENGTH, rawBytes, 0, IV_LENGTH))
-        }
-        val compressed = cipher.doFinal(rawBytes, IV_LENGTH, rawBytes.size - IV_LENGTH)
+        val iv = rawBytes.copyOfRange(0, IV_LENGTH)
+        val ciphertextWithTag = rawBytes.copyOfRange(IV_LENGTH, rawBytes.size)
+        val compressed = Bytes.aesGcmDecrypt(AES_KEY, iv, ciphertextWithTag)
         val jsonBytes = inflateRaw(compressed)
 
         return response.newBuilder()
@@ -172,12 +162,8 @@ internal class ResponseDecryptInterceptor : Interceptor {
     companion object {
         private const val IV_LENGTH = 12
         private const val GCM_TAG_BYTE_LENGTH = 16
-        private const val GCM_TAG_BIT_LENGTH = 128
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val AES_KEY_SPEC = SecretKeySpec(
-            "b60ceae8b003f9d2e44e28cd96bc90b041c675b05a2062bbad46032ee2783ec7".decodeHex().toByteArray(),
-            "AES",
-        )
+        private val AES_KEY = "b60ceae8b003f9d2e44e28cd96bc90b041c675b05a2062bbad46032ee2783ec7".decodeHex()
     }
 }
 
@@ -185,7 +171,7 @@ internal abstract class MangaFireParser(
     context: MangaLoaderContext,
     source: MangaParserSource,
     private val siteLang: String,
-) : PagedMangaParser(context, source, 30), Interceptor, MangaParserAuthProvider {
+) : PagedMangaParser(context, source, 50), Interceptor, MangaParserAuthProvider {
 
     override val configKeyDomain = ConfigKey.Domain("mangafire.to")
 
@@ -344,7 +330,7 @@ internal abstract class MangaFireParser(
             .host(domain)
             .addPathSegments("api/v2/titles")
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("limit", "50")
+            .addQueryParameter("limit", pageSize.toString())
             .addQueryParameter("languages[]", siteLang)
 
         if (!filter.query.isNullOrBlank()) {
