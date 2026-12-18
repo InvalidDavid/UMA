@@ -179,19 +179,7 @@ internal class Submanhwa(context: MangaLoaderContext) :
             ?.toSet()
             .orEmpty()
 
-        val description = buildString {
-            info?.select(".sr-stats .sr-stat")?.joinToString(" | ") { it.text() }
-                ?.takeIf { it.isNotBlank() }?.let { append(it) }
-            doc.selectFirst(".sr-summary > p")?.text()?.takeIf { it.isNotBlank() }?.let {
-                if (isNotEmpty()) append("\n\n")
-                append(it)
-            }
-            if (altNames.isNotEmpty()) {
-                if (isNotEmpty()) append("\n\n")
-                append("Alternative names:\n")
-                altNames.forEach { append("- ").append(it).append('\n') }
-            }
-        }.trim().ifBlank { null }
+        val description =  doc.selectFirst(".sr-summary > p")?.text()?.takeIf { it.isNotBlank() }
 
         val state = when {
             info?.selectFirst(".ongoing") != null -> MangaState.ONGOING
