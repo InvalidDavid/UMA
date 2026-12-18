@@ -18,10 +18,14 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
-import tsuki.util.parseHtml
 import tsuki.util.mapNotNullToSet
+import tsuki.util.parseHtml
+import tsuki.util.toAbsoluteUrl
+import tsuki.util.toRelativeUrl
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
@@ -107,7 +111,7 @@ abstract class KeyoappV2(
             val param = options.first().first
             val values = options.map { it.second }.filterNot { it.second == "novel" }
 
-            if (param == "genre" || param == "genre[]" || param == "genres") {
+            if (param == "genre" || param == "genre[]" || param == "genres" || param == "tag" || param == "tag[]") {
                 resolvedGenreParam = param
                 values.forEach { (name, value) ->
                     if (value.isNotBlank()) {
@@ -222,11 +226,11 @@ abstract class KeyoappV2(
     private fun latestCardToManga(card: Element): Manga {
         val link = card.selectFirst("h2.ru-title > a") ?: card.selectFirst("a[href]")
         ?: throw IllegalStateException("No link in latest card")
-        val url = link.attr("abs:href")
+        val absUrl = link.attr("abs:href")
         return Manga(
-            id = generateUid(url),
-            url = url,
-            publicUrl = url,
+            id = generateUid(absUrl),
+            url = absUrl.toRelativeUrl(domain),
+            publicUrl = absUrl,
             title = link.text().trim(),
             altTitles = emptySet(),
             rating = RATING_UNKNOWN,
@@ -242,11 +246,11 @@ abstract class KeyoappV2(
     }
 
     private fun searchEntryToManga(entry: Element): Manga {
-        val url = entry.attr("abs:href")
+        val absUrl = entry.attr("abs:href")
         return Manga(
-            id = generateUid(url),
-            url = url,
-            publicUrl = url,
+            id = generateUid(absUrl),
+            url = absUrl.toRelativeUrl(domain),
+            publicUrl = absUrl,
             title = entry.selectFirst("h2")?.text()?.trim() ?: "",
             altTitles = emptySet(),
             rating = RATING_UNKNOWN,
@@ -262,7 +266,7 @@ abstract class KeyoappV2(
     }
     
     override suspend fun getDetails(manga: Manga): Manga {
-        val slug = extractSeriesSlug(manga.url) ?: return manga
+        val slug = extractSeriesSlug(manga.url.toAbsoluteUrl(domain)) ?: return manga
         val seriesUrl = "$baseUrl/$slug".toHttpUrl()
         val doc = webClient.httpGet(seriesUrl.toString()).parseHtml()
 
@@ -283,7 +287,7 @@ abstract class KeyoappV2(
         val genres = doc.select("a[href*=\"?browse&tag\"]")
             .mapNotNullToSet { a ->
                 val value = a.attr("abs:href").toHttpUrlOrNull()
-                    ?.queryParameter("tag")
+                    ?.let { it.queryParameter("tag[]") ?: it.queryParameter("tag") }
                     ?.takeIf { it.isNotBlank() }
                     ?: return@mapNotNullToSet null
                 MangaTag(title = a.text().trim(), key = value, source = source)
@@ -360,6 +364,30 @@ abstract class KeyoappV2(
             }
     }
     
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        if (link.host != domain || link.querySize > 0) return null
+        val slug = extractSeriesSlug(link.toString()) ?: return null
+        val path = if (link.pathSegments.firstOrNull() == "series") "/series/$slug" else "/$slug"
+        return getDetails(
+            Manga(
+                id = generateUid("$baseUrl$path"),
+                url = path,
+                publicUrl = "$baseUrl$path",
+                title = "",
+                altTitles = emptySet(),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                coverUrl = null,
+                largeCoverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                description = null,
+                source = source,
+            ),
+        )
+    }
+
     private fun extractSeriesSlug(url: String): String? {
         val parsed = url.toHttpUrlOrNull() ?: return null
         val segments = parsed.pathSegments.filter { it.isNotBlank() }
