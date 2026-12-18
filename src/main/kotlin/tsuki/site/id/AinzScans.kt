@@ -43,7 +43,8 @@ internal class AinzScans(context: MangaLoaderContext) :
 
     override val configKeyDomain = ConfigKey.Domain("v1.ainzscans.uk")
 
-    private val apiBase = "https://api.ainzscans01.com/api"
+    // the API moved from api.ainzscans01.com (now gone from DNS) onto the site's own domain
+    private val apiBase get() = "https://$domain/api"
 
     override val sourceLocale: Locale = Locale.US
 
@@ -361,7 +362,7 @@ internal class AinzScans(context: MangaLoaderContext) :
     }
 
     private fun fixImageUrl(url: String): String {
-        var fixed = if (url.startsWith("http")) url else "https://api.ainzscans01.com$url"
+        var fixed = if (url.startsWith("http")) url else "https://$domain$url"
 
         if (fixed.contains("googleusercontent.com") || fixed.contains("bp.blogspot.com")) {
             fixed = fixed.replace(Regex("""=[swh]\d+[^/?]*($|\?)""", RegexOption.IGNORE_CASE), "=s0$1")
