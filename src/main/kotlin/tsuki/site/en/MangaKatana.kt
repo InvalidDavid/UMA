@@ -17,12 +17,19 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
+import tsuki.util.attrAsRelativeUrl
 import tsuki.util.generateUid
 import tsuki.util.parseHtml
 import tsuki.util.toAbsoluteUrl
+import tsuki.util.toRelativeUrl
 import tsuki.util.urlEncoded
-import java.text.SimpleDateFormat
 
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.Response
+import java.text.SimpleDateFormat
 import java.util.EnumSet
 import java.util.Locale
 import kotlin.collections.isNotEmpty
@@ -35,7 +42,7 @@ private const val three = "?sv=3"
 internal class MangaKatana(context: MangaLoaderContext):
     PagedMangaParser(context, MangaParserSource.MANGAKATANA, pageSize = 24) {
 
-    private val baseUrl = "https://mangakatana.com"
+    private val baseUrl get() = "https://$domain"
 
     override val configKeyDomain = ConfigKey.Domain("mangakatana.com")
 
@@ -87,14 +94,36 @@ internal class MangaKatana(context: MangaLoaderContext):
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter, ): List<Manga> {
         val url = buildUrl(page, order, filter)
         val doc = webClient.httpGet(url).parseHtml()
+        // an exact title match redirects to the title page
+        val location = doc.location().toHttpUrlOrNull()
+        if (location?.pathSegments?.firstOrNull() == "manga" && location.pathSegments.size == 2 && doc.selectFirst("div#book_list") == null) {
+            val path = location.encodedPath
+            return listOf(
+                Manga(
+                    id = legacyUid(path),
+                    title = doc.selectFirst("h1")?.text().orEmpty(),
+                    url = path,
+                    publicUrl = path.toAbsoluteUrl(domain),
+                    coverUrl = doc.selectFirst("div.media div.cover img")?.absUrl("src"),
+                    rating = RATING_UNKNOWN,
+                    contentRating = null,
+                    tags = emptySet(),
+                    authors = emptySet(),
+                    state = null,
+                    altTitles = emptySet(),
+                    source = source,
+                ),
+            )
+        }
         return doc.select("div#book_list > div.item").map { element ->
             val link = element.selectFirst("div.text > h3 > a")!!
             val thumb = element.selectFirst("img")!!
+            val url = link.attrAsRelativeUrl("href")
             Manga(
-                id = generateUid(link.absUrl("href")),
+                id = legacyUid(url),
                 title = link.ownText().ifEmpty { link.text() },
-                url = link.absUrl("href"),
-                publicUrl = link.absUrl("href"),
+                url = url,
+                publicUrl = url.toAbsoluteUrl(domain),
                 coverUrl = thumb.absUrl("src"),
                 rating = RATING_UNKNOWN,
                 contentRating = null,
@@ -141,18 +170,19 @@ internal class MangaKatana(context: MangaLoaderContext):
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val doc = webClient.httpGet(manga.url.toAbsoluteUrl(baseUrl)).parseHtml()
+        val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
         val chapters = doc.select("tr:has(.chapter)")
             .mapNotNull { tr ->
                 val a = tr.selectFirst("a") ?: return@mapNotNull null
                 val href = a.absUrl("href")
                 if (href.isBlank() || href == "#" || !href.startsWith("http")) return@mapNotNull null
+                val url = href.toRelativeUrl(domain)
                 MangaChapter(
-                    id = generateUid(href),
+                    id = legacyUid(url),
                     title = a.text(),
                     number = extractChapterNumber(href),
                     volume = 0,
-                    url = href,
+                    url = url,
                     uploadDate = parseDate(tr.selectFirst(".update_time")?.text()),
                     scanlator = null,
                     branch = null,
@@ -185,6 +215,47 @@ internal class MangaKatana(context: MangaLoaderContext):
             chapters = chapters
         )
     }
+
+    // image servers send JPEGs as application/octet-stream: set the type from the extension
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+        if (contentType != "application/octet-stream") return response
+        val imageType = when (chain.request().url.encodedPath.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "avif" -> "image/avif"
+            else -> return response
+        }
+        return response.newBuilder().header("Content-Type", imageType).build()
+    }
+
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val segments = link.pathSegments
+        if (segments.firstOrNull() != "manga" || segments.getOrNull(1).isNullOrBlank()) return null
+        val url = "/manga/${segments[1]}"
+        return getDetails(
+            Manga(
+                id = legacyUid(url),
+                title = "",
+                url = url,
+                publicUrl = url.toAbsoluteUrl(domain),
+                coverUrl = null,
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                tags = emptySet(),
+                authors = emptySet(),
+                state = null,
+                altTitles = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
+    // ids were made from the absolute url; keep them
+    private fun legacyUid(url: String) = generateUid("https://mangakatana.com$url")
 
     private fun parseStatus(status: String): MangaState? {
         return when {
@@ -268,7 +339,8 @@ internal class MangaKatana(context: MangaLoaderContext):
     override suspend fun getRelatedManga(seed: Manga): List<Manga> = emptyList()
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val url = applyServer(chapter.url)
+        val chapterUrl = chapter.url.toAbsoluteUrl(domain)
+        val url = applyServer(chapterUrl)
         val doc = webClient.httpGet(url).parseHtml()
         parseThzq(doc)?.let {
             if (it.isNotEmpty()) return it
@@ -276,7 +348,7 @@ internal class MangaKatana(context: MangaLoaderContext):
         parseHtmlImages(doc)?.let {
             if (it.isNotEmpty()) return it
         }
-        val fallbackDoc = webClient.httpGet(chapter.url).parseHtml()
+        val fallbackDoc = webClient.httpGet(chapterUrl).parseHtml()
         parseThzq(fallbackDoc)?.let {
             if (it.isNotEmpty()) return it
         }
