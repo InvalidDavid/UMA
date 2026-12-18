@@ -2,14 +2,18 @@ package tsuki.site.id.nsfw
 
 import tsuki.MangaLoaderContext
 import tsuki.MangaSourceParser
+import tsuki.exception.ParseException
 import tsuki.parsers.MadaraParser
 
 import tsuki.model.ContentType
 import tsuki.model.Manga
 import tsuki.model.MangaChapter
+import tsuki.model.MangaListFilter
 import tsuki.model.MangaListFilterCapabilities
 import tsuki.model.MangaParserSource
+import tsuki.model.MangaState
 import tsuki.model.MangaTag
+import tsuki.model.SortOrder
 
 import tsuki.util.attrAsRelativeUrl
 import tsuki.util.attrOrNull
@@ -19,14 +23,17 @@ import tsuki.util.parseHtml
 import tsuki.util.textOrNull
 import tsuki.util.toAbsoluteUrl
 import tsuki.util.toTitleCase
+import tsuki.util.urlEncoded
 
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.jsoup.HttpStatusException
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.HttpURLConnection
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -39,11 +46,63 @@ internal class YuriLab(context: MangaLoaderContext) :
     override val withoutAjax = true
 
     override val filterCapabilities: MangaListFilterCapabilities
-        get() = super.filterCapabilities.copy(isMultipleTagsSupported = false)
+        get() = super.filterCapabilities.copy(isMultipleTagsSupported = true)
+
+    // /manga-genre/ 404s here; filter via search (op=1: all genres)
+    override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
+        val url = buildString {
+            append("https://").append(domain)
+            if (page > 0) append("/page/").append(page + 1)
+            append("/?s=").append(filter.query?.urlEncoded().orEmpty())
+            append("&post_type=wp-manga")
+            filter.tags.forEach { append("&genre%5B%5D=").append(it.key.urlEncoded()) }
+            if (filter.tags.size > 1) append("&op=1")
+            filter.states.forEach {
+                append("&status%5B%5D=")
+                append(
+                    when (it) {
+                        MangaState.ONGOING -> "on-going"
+                        MangaState.FINISHED -> "end"
+                        MangaState.ABANDONED -> "canceled"
+                        MangaState.PAUSED -> "on-hold"
+                        MangaState.UPCOMING -> "upcoming"
+                        else -> throw IllegalArgumentException("$it not supported")
+                    },
+                )
+            }
+            if (filter.year != 0) append("&release=").append(filter.year)
+            append("&m_orderby=")
+            append(
+                when (order) {
+                    SortOrder.POPULARITY -> "views"
+                    SortOrder.UPDATED -> "latest"
+                    SortOrder.NEWEST -> "new-manga"
+                    SortOrder.ALPHABETICAL -> "alphabet"
+                    SortOrder.RATING -> "rating"
+                    else -> ""
+                },
+            )
+        }
+        val doc = try {
+            webClient.httpGet(url).parseHtml()
+        } catch (e: HttpStatusException) {
+            // past the last page
+            if (page > 0 && e.statusCode == HttpURLConnection.HTTP_NOT_FOUND) return emptyList()
+            throw ParseException("Can't fetch data from source!", url)
+        }
+        return parseMangaList(doc)
+    }
 
     override fun parseMangaList(doc: Document): List<Manga> {
+        val titles = doc.select("div.manga__item").associate { item ->
+            item.selectFirst("a")?.attrAsRelativeUrl("href") to item.selectFirst(".post-title h2, .post-title h3")?.text()
+        }
         return super.parseMangaList(doc).map { manga ->
-            manga.copy(coverUrl = manga.coverUrl?.replace(Regex("""-\d+x\d+(?=\.\w+$)"""), ""))
+            manga.copy(
+                // .post-title also holds the excerpt
+                title = titles[manga.url]?.trim()?.ifEmpty { null } ?: manga.title,
+                coverUrl = manga.coverUrl?.replace(Regex("""-\d+x\d+(?=\.\w+$)"""), ""),
+            )
         }
     }
 

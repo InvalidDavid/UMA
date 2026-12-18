@@ -23,6 +23,8 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.decrypt.Bytes
+import tsuki.util.decrypt.Bytes.decodeHex
 import tsuki.util.generateUid
 import tsuki.util.parseJson
 import tsuki.util.nullIfEmpty
@@ -30,109 +32,138 @@ import tsuki.util.nullIfEmpty
 import okhttp3.Interceptor
 import org.jsoup.Jsoup
 import java.util.EnumSet
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.supervisorScope
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.ScheduledThreadPoolExecutor
-import java.util.concurrent.Semaphore
-import okio.ByteString
-import okio.ByteString.Companion.decodeBase64
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Builder
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.ByteArrayOutputStream
+import java.util.zip.Inflater
 
 internal class VrfSigner {
+    @Volatile
+    private var clockOffsetSeconds: Long = 0L
+
     fun interceptor() = Interceptor { chain ->
         val request = chain.request()
         val url = request.url
-        if (url.encodedPath.startsWith("/api/")) {
-            val params = url.queryParameterNames
-                .flatMap { key -> url.queryParameterValues(key).map { key to it } }
-                .sortedBy { it.first }
-            val sortedQueryUrl = buildString {
-                append(url.encodedPath.removePrefix("/api"))
-                if (params.isNotEmpty()) {
-                    append('?')
-                    var lastKey = ""
-                    var index = 0
-                    append(
-                        params.joinToString("&") { (key, value) ->
-                            val newKey = if (key.endsWith("[]")) {
-                                if (lastKey != key) index = 0
-                                lastKey = key
-                                key.replace("[]", "[${index++}]")
-                            } else {
-                                key
-                            }
-                            "$newKey=$value"
-                        },
-                    )
+        if (url.encodedPath.startsWith("/api/v2/")) {
+            val cleanUrl = if (url.queryParameter("vrf") != null) {
+                url.newBuilder().removeAllQueryParameters("vrf").build()
+            } else {
+                url
+            }
+            val signedRequest = signRequest(request, cleanUrl)
+            val response = chain.proceed(signedRequest)
+            if (response.code == 403 || response.code == 401) {
+                if (syncClockFromHeader(response.headers.getDate("Date")?.time)) {
+                    response.close()
+                    return@Interceptor chain.proceed(signRequest(request, cleanUrl))
                 }
             }
-            val builder = url.newBuilder().query(null)
-            params.forEach { (k, v) -> builder.addQueryParameter(k, v) }
-            builder.addQueryParameter("vrf", sign(sortedQueryUrl))
-            val newRequest = request.newBuilder().url(builder.build()).build()
-            chain.proceed(newRequest)
+            response
         } else {
             chain.proceed(request)
         }
     }
 
-    private fun sign(path: String): String {
-        var data = path.toByteArray(Charsets.UTF_8)
-        for ((table, key, iv) in STAGES) {
-            data = encryptStage(data, table, key, iv)
+    private fun signRequest(request: okhttp3.Request, cleanUrl: okhttp3.HttpUrl): okhttp3.Request {
+        val pathAndQuery = buildString {
+            append(cleanUrl.encodedPath)
+            cleanUrl.encodedQuery?.let {
+                append('?')
+                append(it)
+            }
         }
-        return ByteString.of(*data).base64Url().trimEnd('=')
+        val signedUrl = cleanUrl.newBuilder()
+            .addQueryParameter("vrf", sign(pathAndQuery))
+            .build()
+        return request.newBuilder().url(signedUrl).build()
     }
 
-    private fun encryptStage(data: ByteArray, table: ByteArray, key: ByteArray, iv: Int): ByteArray {
-        val out = ByteArray(data.size)
-        var prev = iv
-        val keySize = key.size
-        for (i in data.indices) {
-            prev = table[(data[i].toInt() xor key[i % keySize].toInt() xor prev) and 0xFF].toInt() and 0xFF
-            out[i] = prev.toByte()
+    private fun syncClockFromHeader(serverTimeMs: Long?): Boolean {
+        if (serverTimeMs == null) return false
+        val newOffset = (serverTimeMs - System.currentTimeMillis()) / 1000L
+        if (kotlin.math.abs(newOffset - clockOffsetSeconds) >= 5L) {
+            clockOffsetSeconds = newOffset
+            return true
         }
-        return out
+        return false
+    }
+
+    fun sign(pathAndQuery: String): String {
+        val nowSeconds = (System.currentTimeMillis() / 1000L) + clockOffsetSeconds
+        val bucket = (nowSeconds / TIME_STEP_SECONDS).toString(36)
+        val payload = "$bucket\n$pathAndQuery"
+        val mac = Bytes.hmac(HMAC_KEY, payload.toByteArray(Charsets.UTF_8))
+        val macToken = Bytes.toBase64Url(mac.copyOf(MAC_BYTE_LENGTH))
+        return "$KEY_ID.$bucket.$macToken"
     }
 
     companion object {
-        private fun decodeB64(str: String) = str.decodeBase64()!!.toByteArray()
-
-        private const val TABLE_1 = "yINlmUNho8VYJT+ibTIP+9ESiULpVEtMOoD6U6lRE0R/xwXo/Xp9NrUgC4cw/Lmo33vUyjUE40kUoEWIr/fxfNNcq2s79ShQ5NhNrFnJ4hXPwOu/SuXzIbuTQKGFvfm08E9jvCfqAtoDqvQq3dVWPQFmJjgvkISBeXY3BgANR+yVnjGbcxZ47d6kLNfZPIayTq3/YGySb1KuVZodWp/WGNAO5pfMcpaK53Hhs0allBszaMaxuouOwdxbwgxIw6YunSsXjI05Yi0j9j4eHKfSXR8Ifo/Od+8iamRfCXTyvm7NGRGYdcQ0ywcK/u6RXhrbcCm4t2eCtrDgQVecJGkQ+A=="
-        private const val KEY_1 = "0Ec58JOY3uBzJK9m3zqIOpdlF7UFiax9DmA="
-        private const val TABLE_2 = "IUFltCxD3Oc2cwCgkJffthaOg9cgPUb0LgW6H/VtfcF0kc5F25t+aWj6JH9VOhOaY0rAFdUxlDnl5BLNvwEJvQtP5qcw7vdb/K+chnbwnspSHT8mz5lqwz41TezG0hkO06FTjJZhsyNuFLDpD2ZZxQj/QIRcF90zpmQ7Byu483WsQqUE0C342HL+JXngRB6fRzxRyVTaKu83h7UYTJ0QMt6ixFh6S3F8gqkKwrGTL3jHNBsD45UnifK8+RGtishQV2K3rujLKEkiZxpr2dYcudFW4oFsDKhad3CLBvuyTqsCo4B7mL5IKQ1vXo/MOOvq1I1d8ar9X6Ttu5KF4fZgiA=="
-        private const val KEY_2 = "AAdjb1iPY8CiDmq9H34tKTBF8a3oDQ=="
-        private const val TABLE_3 = "NQHlu1/wVO5EmkwQymF810qqY2xG1k2obcas4Z9mCsPEIFl9pRIjFxbJ7ybMHbBckT5Ton85E0FOeHezbh/mjlEYpmpnlXOS8dgrqeq2KfxImTh1YK9y0PeMNhzA1OQzSY9brYOJq/l2QnE/hwOeZIhPixVSKIUlDb5vLcH6RWKxkIEMuP0bDwIqQ71AJJaEaMJL7A6YtyIwoRT+L5v4aZzodN/0+3nOGsfblFjgxSfPzVDjNFeNl5P26+kEC/8AHgdrpAbt3hHz3HrRN1Y6e+JHgF7ncFWnoF0y3THL1S71WgWGCa6KtSzTCCG58n68nTyj2T3Sshk7utqCtMi/ZQ=="
-        private const val KEY_3 = "DELOJgPsVaCcblDtTGMdHzM="
-
-        private val STAGES: List<Triple<ByteArray, ByteArray, Int>> = listOf(
-            Triple(decodeB64(TABLE_1), decodeB64(KEY_1), 0x5A),
-            Triple(decodeB64(TABLE_2), decodeB64(KEY_2), 0x35),
-            Triple(decodeB64(TABLE_3), decodeB64(KEY_3), 0xBA),
-        )
+        private const val KEY_ID = "utl"
+        private const val TIME_STEP_SECONDS = 600L
+        private const val MAC_BYTE_LENGTH = 12
+        private val HMAC_KEY = "094a0f89c9824dc1c39867de5ad376c0173f4f48554d3bed808732de70132e96".decodeHex()
     }
 }
 
-private class RateLimitInterceptor(
-    maxRequestsPerSecond: Int = 2
-) : Interceptor {
-
-    private val semaphore = Semaphore(maxRequestsPerSecond)
-    private val scheduler = ScheduledThreadPoolExecutor(1).apply {
-        removeOnCancelPolicy = true
-    }
-    private val releaseDelayMs = 1000L / maxRequestsPerSecond
-
+internal class ResponseDecryptInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
-        semaphore.acquire()
-        try {
-            return chain.proceed(chain.request())
-        } finally {
-            scheduler.schedule({ semaphore.release() }, releaseDelayMs, TimeUnit.MILLISECONDS)
+        val response = chain.proceed(chain.request())
+        if (!response.isSuccessful || response.header("X-Enc") != "1") {
+            return response
         }
+        val rawBody = response.body
+        val rawBytes = rawBody.bytes()
+        if (rawBytes.size <= IV_LENGTH + GCM_TAG_BYTE_LENGTH) {
+            return response.newBuilder()
+                .body(rawBytes.toResponseBody(rawBody.contentType()))
+                .build()
+        }
+
+        val iv = rawBytes.copyOfRange(0, IV_LENGTH)
+        val ciphertextWithTag = rawBytes.copyOfRange(IV_LENGTH, rawBytes.size)
+        val compressed = Bytes.aesGcmDecrypt(AES_KEY, iv, ciphertextWithTag)
+        val jsonBytes = inflateRaw(compressed)
+
+        return response.newBuilder()
+            .removeHeader("X-Enc")
+            .header("Content-Type", JSON_MEDIA_TYPE.toString())
+            .body(jsonBytes.toResponseBody(JSON_MEDIA_TYPE))
+            .build()
+    }
+
+    private fun inflateRaw(input: ByteArray): ByteArray {
+        val inflater = Inflater(true)
+        return try {
+            inflater.setInput(input)
+            val out = ByteArrayOutputStream(input.size * 2)
+            val buffer = ByteArray(4096)
+            while (!inflater.finished()) {
+                val count = inflater.inflate(buffer)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                } else {
+                    out.write(buffer, 0, count)
+                }
+            }
+            out.toByteArray()
+        } finally {
+            inflater.end()
+        }
+    }
+
+    companion object {
+        private const val IV_LENGTH = 12
+        private const val GCM_TAG_BYTE_LENGTH = 16
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val AES_KEY = "b60ceae8b003f9d2e44e28cd96bc90b041c675b05a2062bbad46032ee2783ec7".decodeHex()
     }
 }
 
@@ -140,7 +171,7 @@ internal abstract class MangaFireParser(
     context: MangaLoaderContext,
     source: MangaParserSource,
     private val siteLang: String,
-) : PagedMangaParser(context, source, 30), Interceptor, MangaParserAuthProvider {
+) : PagedMangaParser(context, source, 50), Interceptor, MangaParserAuthProvider {
 
     override val configKeyDomain = ConfigKey.Domain("mangafire.to")
 
@@ -155,10 +186,12 @@ internal abstract class MangaFireParser(
         SortOrder.POPULARITY_MONTH,
     )
 
+    private val vrfSigner = VrfSigner()
+
     private val apiClient by lazy {
         val newHttpClient = context.httpClient.newBuilder()
-//            .addInterceptor(RateLimitInterceptor(2)) future feature?
-            .addInterceptor(VrfSigner().interceptor())
+            .addInterceptor(vrfSigner.interceptor())
+            .addInterceptor(ResponseDecryptInterceptor())
             .addInterceptor { chain ->
                 chain.proceed(
                     chain.request().newBuilder()
@@ -181,14 +214,20 @@ internal abstract class MangaFireParser(
         var lastResponse: org.json.JSONObject? = null
         repeat(maxRetries) {
             val json = apiClient.httpGet(url).parseJson()
-            if (json.optString("message").equals("Missing token.", ignoreCase = true)) {
+            val code = json.optString("code")
+            val message = json.optString("message")
+            if (
+                message.equals("Missing token.", ignoreCase = true) ||
+                code.equals("missing_token", ignoreCase = true) ||
+                code.equals("token_expired", ignoreCase = true)
+            ) {
                 lastResponse = json
                 return@repeat
             }
             return json
         }
         throw ParseException(
-            "Missing token after $maxRetries retries. Last response: $lastResponse",
+            "Missing or expired token after $maxRetries retries. Last response: $lastResponse",
             url,
         )
     }
@@ -289,9 +328,9 @@ internal abstract class MangaFireParser(
         val urlBuilder = Builder()
             .scheme("https")
             .host(domain)
-            .addPathSegments("api/titles")
+            .addPathSegments("api/v2/titles")
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("limit", "50")
+            .addQueryParameter("limit", pageSize.toString())
             .addQueryParameter("languages[]", siteLang)
 
         if (!filter.query.isNullOrBlank()) {
@@ -367,23 +406,20 @@ internal abstract class MangaFireParser(
 
         try {
             val response = apiGetJsonWithRetry(url)
-            val items = response.optJSONArray("items")
-                ?: throw ParseException("Missing 'items' array in API response", url)
+            val items = response.optJSONArray("data")
+                ?: throw ParseException("Missing 'data' array in API response", url)
 
             val mangas = mutableListOf<Manga>()
             for (i in 0 until items.length()) {
                 try {
                     val obj = items.getJSONObject(i)
-                    val hid = obj.getString("hid")
+                    val hid = obj.getString("id")
                     val title = obj.getString("title")
                     val slug = obj.optString("slug").nullIfEmpty()
-                    val poster = obj.optJSONObject("poster")
-                    val cover = poster?.optString("large")
-                        ?: poster?.optString("medium")
-                        ?: poster?.optString("small")
-                        ?: ""
+                    val cover = posterUrl(obj.optJSONObject("poster"))
 
-                    val urlPath = "/title/$hid${slug?.let { "-$it" } ?: ""}"
+                    val urlPath = obj.optString("url").nullIfEmpty()
+                        ?: "/title/$hid${slug?.let { "-$it" } ?: ""}"
 
                     mangas.add(
                         Manga(
@@ -407,6 +443,8 @@ internal abstract class MangaFireParser(
                 }
             }
             return mangas
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: ParseException) {
             throw e
         } catch (e: Exception) {
@@ -425,46 +463,38 @@ internal abstract class MangaFireParser(
         }
 
         val hid = extractHid(manga.url)
-        val detailsUrl = "https://$domain/api/titles/$hid"
+        val detailsUrl = "https://$domain/api/v2/titles/$hid"
 
         val result = try {
             coroutineScope {
                 val detailsJson = apiGetJsonWithRetry(detailsUrl)
                 val data = detailsJson.getJSONObject("data")
-                val hasVolumes = data.optBoolean("hasVolumes", false)
+                val hasVolumes = data.optBoolean("has_volumes", false)
 
                 val chaptersDeferred = async { fetchChapters(hid, hasVolumes) }
 
                 val title = data.getString("title")
-                val poster = data.optJSONObject("poster")
-                val cover = poster?.optString("large") ?: poster?.optString("medium")
-                ?: poster?.optString("small")
-                val synopsisHtml = data.optString("synopsisHtml", null)
-                val status = data.optString("status", null)
-                val type = data.optString("type", null)
-                val authorsList = data.optJSONArray("authors")?.let { arr ->
-                    (0 until arr.length()).map { arr.getJSONObject(it).getString("title") }
-                }.orEmpty()
-                val artistsList = data.optJSONArray("artists")?.let { arr ->
-                    (0 until arr.length()).map { arr.getJSONObject(it).getString("title") }
-                }.orEmpty()
-                val genres = data.optJSONArray("genres")?.let { arr ->
-                    (0 until arr.length()).map { arr.getJSONObject(it).getString("title") }
-                }
-                val themes = data.optJSONArray("themes")?.let { arr ->
-                    (0 until arr.length()).map { arr.getJSONObject(it).getString("title") }
-                }
-                val altTitlesArray = data.optJSONArray("altTitles")?.let { arr ->
+                val cover = posterUrl(data.optJSONObject("poster"))
+                val synopsisHtml = data.optString("synopsis_html").nullIfEmpty()
+                val status = data.optString("status").nullIfEmpty()
+                val type = data.optString("type").nullIfEmpty()
+                val authorsList = data.optNameList("authors")
+                val artistsList = data.optNameList("artists")
+                val genres = data.optNameList("genres")
+                val themes = data.optNameList("themes")
+                val altTitlesArray = data.optJSONArray("alt_titles")?.let { arr ->
                     (0 until arr.length()).map { arr.getString(it) }
                 } ?: emptyList()
-                val rawRating = data.optDouble("rating", -1.0)
+                val rawRating = data.optDouble("rated_avg", Double.NaN).takeIf { !it.isNaN() }
+                    ?: data.optJSONObject("rating")?.optDouble("average", Double.NaN)?.takeIf { !it.isNaN() }
+                    ?: -1.0
                 val rating = if (rawRating >= 0.0) (rawRating / 10.0).toFloat() else RATING_UNKNOWN
                 val synopsisText = synopsisHtml?.let { Jsoup.parseBodyFragment(it).text() } ?: ""
 
                 val genreList = buildList {
                     type?.let { add(it.replaceFirstChar { c -> c.uppercase() }) }
-                    genres?.let { addAll(it) }
-                    themes?.let { addAll(it) }
+                    addAll(genres)
+                    addAll(themes)
                 }
                 val genreTags = genreList.mapNotNull { name ->
                     tags.find { it.title == name }
@@ -491,6 +521,8 @@ internal abstract class MangaFireParser(
                     chapters = chapters,
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: ParseException) {
             throw e
         } catch (e: Exception) {
@@ -507,16 +539,21 @@ internal abstract class MangaFireParser(
         return result
     }
 
+    private fun org.json.JSONObject.optNameList(key: String): List<String> =
+        optJSONArray(key)?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.getJSONObject(it).optString("name").nullIfEmpty() }
+        }.orEmpty()
+
     private suspend fun fetchChapters(hid: String, hasVolumes: Boolean): List<MangaChapter> {
-        val base = "https://$domain/api/titles/$hid"
+        val base = "https://$domain/api/v2/titles/$hid"
         val chapters = mutableListOf<MangaChapter>()
+        val pageSemaphore = Semaphore(4)
 
         try {
-            val firstUrl = "$base/chapters?language=$siteLang&sort=number&order=desc&page=1&limit=200"
+            val firstUrl = "$base/chapters?language=$siteLang&sort=number&order=desc&page=1&limit=200&with_total=1"
             val firstJson = apiGetJsonWithRetry(firstUrl)
-            val firstItems = firstJson.optJSONArray("items") ?: org.json.JSONArray()
-            val meta = firstJson.optJSONObject("meta")
-            val lastPage = meta?.optInt("lastPage", 1) ?: 1
+            val firstItems = firstJson.optJSONArray("data") ?: org.json.JSONArray()
+            val lastPage = firstJson.optJSONObject("meta")?.optInt("last_page", 1) ?: 1
 
             addChapters(firstItems, hid, chapters)
 
@@ -524,13 +561,17 @@ internal abstract class MangaFireParser(
                 supervisorScope {
                     val deferred = (2..lastPage).map { page ->
                         async {
-                            try {
-                                val json = apiGetJsonWithRetry(
-                                    "$base/chapters?language=$siteLang&sort=number&order=desc&page=$page&limit=200"
-                                )
-                                json.optJSONArray("items") ?: org.json.JSONArray()
-                            } catch (_: Exception) {
-                                org.json.JSONArray()
+                            pageSemaphore.withPermit {
+                                try {
+                                    val json = apiGetJsonWithRetry(
+                                        "$base/chapters?language=$siteLang&sort=number&order=desc&page=$page&limit=200"
+                                    )
+                                    json.optJSONArray("data") ?: org.json.JSONArray()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    org.json.JSONArray()
+                                }
                             }
                         }
                     }
@@ -539,39 +580,44 @@ internal abstract class MangaFireParser(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
         }
 
         if (hasVolumes) {
             try {
-                val volJson = apiGetJsonWithRetry("$base/volumes?language=$siteLang")
-                val volItems = volJson.optJSONArray("items") ?: org.json.JSONArray()
-                for (i in 0 until volItems.length()) {
-                    val vol = volItems.getJSONObject(i)
-                    if (vol.optString("language", "") != siteLang) continue
-                    val volId = vol.getInt("id")
-                    val volNumber = vol.getDouble("number").toFloat()
-                    val volName = vol.optString("name", "").takeIf { it.isNotBlank() }
-                    val chapterCount = vol.optInt("chapterCount", 0)
-                    val title = buildString {
-                        append("Vol. ")
-                        append(volNumber.toString().removeSuffix(".0"))
-                        if (volName != null) append(" - $volName")
+                val firstVolJson = apiGetJsonWithRetry("$base/volumes?language=$siteLang&page=1&limit=200&with_total=1")
+                val firstVolItems = firstVolJson.optJSONArray("data") ?: org.json.JSONArray()
+                val volLastPage = firstVolJson.optJSONObject("meta")?.optInt("last_page", 1) ?: 1
+
+                addVolumes(firstVolItems, hid, chapters)
+
+                if (volLastPage > 1) {
+                    supervisorScope {
+                        val deferred = (2..volLastPage).map { page ->
+                            async {
+                                pageSemaphore.withPermit {
+                                    try {
+                                        val json = apiGetJsonWithRetry(
+                                            "$base/volumes?language=$siteLang&page=$page&limit=200"
+                                        )
+                                        json.optJSONArray("data") ?: org.json.JSONArray()
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        org.json.JSONArray()
+                                    }
+                                }
+                            }
+                        }
+                        deferred.awaitAll().forEach { items ->
+                            addVolumes(items, hid, chapters)
+                        }
                     }
-                    chapters.add(
-                        MangaChapter(
-                            id = generateUid("/title/$hid/vol/$volId"),
-                            title = title,
-                            number = volNumber,
-                            volume = 0,
-                            url = "/title/$hid/vol/$volId",
-                            scanlator = if (chapterCount > 0) "$chapterCount chapters" else "",
-                            uploadDate = 0L,
-                            branch = "Volume",
-                            source = source,
-                        )
-                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {}
         }
 
@@ -586,16 +632,49 @@ internal abstract class MangaFireParser(
             .sortedBy { it.number }
     }
 
+    private fun addVolumes(volItems: org.json.JSONArray, hid: String, chapters: MutableList<MangaChapter>) {
+        for (i in 0 until volItems.length()) {
+            try {
+                val vol = volItems.getJSONObject(i)
+                if (vol.optString("language", "") != siteLang) continue
+                val volId = vol.getString("id")
+                val volNumber = vol.getDouble("number").toFloat()
+                val volName = vol.optString("name", "").takeIf { it.isNotBlank() && it != "null" }
+                val chapterCount = vol.optInt("chapter_count", 0)
+                val title = buildString {
+                    append("Vol. ")
+                    append(volNumber.toString().removeSuffix(".0"))
+                    if (volName != null) append(" - $volName")
+                }
+                chapters.add(
+                    MangaChapter(
+                        id = generateUid("/title/$hid/vol/$volId"),
+                        title = title,
+                        number = volNumber,
+                        volume = 0,
+                        url = "/title/$hid/vol/$volId",
+                        scanlator = if (chapterCount > 0) "$chapterCount chapters" else "",
+                        uploadDate = 0L,
+                        branch = "Volume",
+                        source = source,
+                    )
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private fun addChapters(items: org.json.JSONArray, hid: String, list: MutableList<MangaChapter>) {
         for (i in 0 until items.length()) {
             try {
                 val ch = items.getJSONObject(i)
                 if (ch.optString("language", "") != siteLang) continue
-                val id = ch.getInt("id")
+                val id = ch.getString("id")
                 val number = ch.getDouble("number").toFloat()
-                val name = ch.optString("name", null)
-                val createdAt = ch.optLong("createdAt", 0L) * 1000L
+                val name = ch.optString("name", "").takeIf { it.isNotBlank() && it != "null" }
+                val createdAt = ch.optLong("created_at", 0L) * 1000L
                 val type = ch.optString("type", "Unknown")
+                val volume = ch.optInt("volume", 0)
                 val chapterUrl = "/title/$hid/$id"
                 val displayName = buildString {
                     append("Ch. ")
@@ -607,7 +686,7 @@ internal abstract class MangaFireParser(
                         id = generateUid(chapterUrl),
                         title = displayName,
                         number = number,
-                        volume = 0,
+                        volume = volume,
                         url = chapterUrl,
                         scanlator = null,
                         uploadDate = createdAt,
@@ -620,37 +699,96 @@ internal abstract class MangaFireParser(
         }
     }
 
-    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> = try {
+    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         val chapterId = chapter.url.substringAfterLast("/")
         val isVolume = chapter.url.contains("/vol/")
         val endpoint = if (isVolume) "volumes" else "chapters"
+        val pagesUrl = "https://$domain/api/v2/$endpoint/$chapterId"
 
-        val response = apiGetJsonWithRetry("https://$domain/api/$endpoint/$chapterId")
-        val data = response.optJSONObject("data") ?: return emptyList()
-        val pagesArray = data.optJSONArray("pages") ?: return emptyList()
-        val pages = ArrayList<MangaPage>(pagesArray.length())
-        for (i in 0 until pagesArray.length()) {
-            val pageObj = pagesArray.getJSONObject(i)
-            val url = pageObj.getString("url")
-            pages.add(
-                MangaPage(
-                    id = generateUid(url),
-                    url = url,
-                    preview = null,
-                    source = source,
+        return try {
+            val response = apiGetJsonWithRetry(pagesUrl)
+            val data = response.optJSONObject("data") ?: return emptyList()
+            val pagesArray = data.optJSONObject("pages")?.optJSONArray("items") ?: return emptyList()
+            val pages = ArrayList<MangaPage>(pagesArray.length())
+            for (i in 0 until pagesArray.length()) {
+                val pageObj = pagesArray.getJSONObject(i)
+                val url = pageObj.getString("url")
+                pages.add(
+                    MangaPage(
+                        id = generateUid(url),
+                        url = url,
+                        preview = null,
+                        source = source,
+                    )
                 )
-            )
+            }
+            pages
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ParseException) {
+            throw e
+        } catch (e: Exception) {
+            throw ParseException("Failed to load pages: ${e.message}", pagesUrl, e)
         }
-        pages
-    } catch (_: Exception) {
-        emptyList()
     }
 
-    override suspend fun getRelatedManga(seed: Manga): List<Manga> = emptyList()
+    override suspend fun getRelatedManga(seed: Manga): List<Manga> {
+        val hid = extractHid(seed.url)
+        val url = "https://$domain/api/v2/titles/$hid/recommendations?languages[]=$siteLang&page=1&limit=30"
+
+        return try {
+            val response = apiGetJsonWithRetry(url)
+            val items = response.optJSONArray("data") ?: return emptyList()
+
+            val mangas = mutableListOf<Manga>()
+            for (i in 0 until items.length()) {
+                try {
+                    val obj = items.getJSONObject(i)
+                    val title = obj.getString("title")
+                    val slug = obj.optString("slug").nullIfEmpty()
+                    val cover = posterUrl(obj.optJSONObject("poster"))
+                    val urlPath = obj.optString("url").nullIfEmpty()
+                        ?: "/title/${obj.getString("id")}${slug?.let { "-$it" } ?: ""}"
+
+                    mangas.add(
+                        Manga(
+                            id = generateUid(urlPath),
+                            url = urlPath,
+                            publicUrl = "https://$domain$urlPath",
+                            title = title,
+                            coverUrl = cover,
+                            source = source,
+                            altTitles = emptySet(),
+                            largeCoverUrl = null,
+                            authors = emptySet(),
+                            contentRating = null,
+                            rating = RATING_UNKNOWN,
+                            state = null,
+                            tags = emptySet(),
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            mangas
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ParseException) {
+            throw e
+        } catch (e: Exception) {
+            throw ParseException("Failed to load related manga: ${e.message}", url, e)
+        }
+    }
 
     override val authUrl: String get() = "https://$domain"
     override suspend fun isAuthorized(): Boolean = true
     override suspend fun getUsername(): String = ""
+
+    private fun posterUrl(poster: org.json.JSONObject?): String? = poster?.let {
+        listOf("large", "medium", "small").firstNotNullOfOrNull { size ->
+            it.optString(size).takeIf { url -> url.startsWith("http") }
+        }
+    }
 
     private fun extractHid(url: String): String {
         val lastPart = url.removeSuffix("/").substringAfterLast("/")

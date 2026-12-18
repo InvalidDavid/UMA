@@ -24,6 +24,8 @@ import tsuki.util.oneOrThrowIfMany
 import tsuki.util.urlEncoded
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -39,9 +41,9 @@ import kotlin.collections.toSet
 internal class AinzScans(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.AINZSCANS, pageSize = 20) {
 
-    override val configKeyDomain = ConfigKey.Domain("v2.ainzscans01.com")
+    override val configKeyDomain = ConfigKey.Domain("v1.ainzscans.uk")
 
-    private val apiBase = "https://api.ainzscans01.com/api"
+    private val apiBase get() = "https://$domain/api"
 
     override val sourceLocale: Locale = Locale.US
 
@@ -61,8 +63,16 @@ internal class AinzScans(context: MangaLoaderContext) :
 
     override suspend fun getFilterOptions() = MangaListFilterOptions(
         availableTags = getOrFetchGenres().values.toSet(),
-        availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED, MangaState.PAUSED),
-        availableContentTypes = EnumSet.of(ContentType.MANGA, ContentType.MANHWA, ContentType.MANHUA),
+        availableStates = EnumSet.of(
+            MangaState.ONGOING,
+            MangaState.FINISHED,
+            MangaState.PAUSED
+        ),
+        availableContentTypes = EnumSet.of(
+            ContentType.MANGA,
+            ContentType.MANHWA,
+            ContentType.MANHUA
+        ),
     )
 
     @Volatile
@@ -101,7 +111,24 @@ internal class AinzScans(context: MangaLoaderContext) :
         .add("Origin", "https://$domain")
         .build()
 
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val response = chain.proceed(chain.request())
+        val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+        if (contentType != "application/octet-stream") return response
+        val imageType = when (chain.request().url.encodedPath.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            else -> return response
+        }
+        return response.newBuilder().header("Content-Type", imageType).build()
+    }
+
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
+        if (order == SortOrder.UPDATED && filter.query.isNullOrBlank() && filter.tags.isEmpty() && filter.states.isEmpty()) {
+            return getUpdatesPage(page, filter)
+        }
         val url = buildString {
             append(apiBase)
             append("/search?type=COMIC")
@@ -153,6 +180,47 @@ internal class AinzScans(context: MangaLoaderContext) :
         return parseListJson(json)
     }
 
+    private suspend fun getUpdatesPage(page: Int, filter: MangaListFilter): List<Manga> {
+        val url = buildString {
+            append(apiBase)
+            append("/updates?limit=").append(pageSize)
+            append("&page=").append(page)
+            filter.types.oneOrThrowIfMany()?.let { type ->
+                when (type) {
+                    ContentType.MANGA -> "MANGA"
+                    ContentType.MANHWA -> "MANHWA"
+                    ContentType.MANHUA -> "MANHUA"
+                    else -> null
+                }?.let { append("&type=").append(it) }
+            }
+        }
+        val json = webClient.httpGet(url).body?.string().orEmpty()
+        val items = JSONObject(json).optJSONArray("items") ?: return emptyList()
+        val result = ArrayList<Manga>(items.length())
+        for (i in 0 until items.length()) {
+            val item = items.getJSONObject(i)
+            val slug = item.optString("series_slug").ifEmpty { continue }
+            val relativeUrl = "/comic/$slug"
+            result.add(
+                Manga(
+                    id = generateUid(relativeUrl),
+                    url = relativeUrl,
+                    publicUrl = "https://$domain$relativeUrl",
+                    title = item.optString("series_title").ifEmpty { slug },
+                    coverUrl = item.optString("poster_image_url").nullIfEmpty()?.let(::onSiteDomain),
+                    rating = RATING_UNKNOWN,
+                    contentRating = ContentRating.SAFE,
+                    tags = emptySet(),
+                    state = null,
+                    authors = emptySet(),
+                    altTitles = emptySet(),
+                    source = source,
+                )
+            )
+        }
+        return result
+    }
+
     private fun parseListJson(json: String): List<Manga> {
         val result = mutableListOf<Manga>()
         try {
@@ -163,7 +231,7 @@ internal class AinzScans(context: MangaLoaderContext) :
                 val slug = item.optString("slug").ifEmpty { continue }
                 val relativeUrl = "/comic/$slug"
                 val title = item.optString("title").ifEmpty { slug }
-                val cover = item.optString("poster_image_url").nullIfEmpty()
+                val cover = item.optString("poster_image_url").nullIfEmpty()?.let(::onSiteDomain)
                 result.add(
                     Manga(
                         id = generateUid(relativeUrl),
@@ -290,8 +358,15 @@ internal class AinzScans(context: MangaLoaderContext) :
         }
     }
 
+    private fun onSiteDomain(url: String): String {
+        if (url.startsWith("/")) return "https://$domain$url"
+        val httpUrl = url.toHttpUrlOrNull() ?: return url
+        if (!httpUrl.encodedPath.startsWith("/api/uploads/")) return url
+        return httpUrl.newBuilder().host(domain).build().toString()
+    }
+
     private fun fixImageUrl(url: String): String {
-        var fixed = if (url.startsWith("http")) url else "https://api.ainzscans01.com$url"
+        var fixed = if (url.startsWith("http")) url else "https://$domain$url"
 
         if (fixed.contains("googleusercontent.com") || fixed.contains("bp.blogspot.com")) {
             fixed = fixed.replace(Regex("""=[swh]\d+[^/?]*($|\?)""", RegexOption.IGNORE_CASE), "=s0$1")
