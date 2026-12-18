@@ -43,7 +43,6 @@ internal class AinzScans(context: MangaLoaderContext) :
 
     override val configKeyDomain = ConfigKey.Domain("v1.ainzscans.uk")
 
-    // the API moved from api.ainzscans01.com (now gone from DNS) onto the site's own domain
     private val apiBase get() = "https://$domain/api"
 
     override val sourceLocale: Locale = Locale.US
@@ -64,8 +63,16 @@ internal class AinzScans(context: MangaLoaderContext) :
 
     override suspend fun getFilterOptions() = MangaListFilterOptions(
         availableTags = getOrFetchGenres().values.toSet(),
-        availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED, MangaState.PAUSED),
-        availableContentTypes = EnumSet.of(ContentType.MANGA, ContentType.MANHWA, ContentType.MANHUA),
+        availableStates = EnumSet.of(
+            MangaState.ONGOING,
+            MangaState.FINISHED,
+            MangaState.PAUSED
+        ),
+        availableContentTypes = EnumSet.of(
+            ContentType.MANGA,
+            ContentType.MANHWA,
+            ContentType.MANHUA
+        ),
     )
 
     @Volatile
@@ -104,7 +111,6 @@ internal class AinzScans(context: MangaLoaderContext) :
         .add("Origin", "https://$domain")
         .build()
 
-    // cdn.uqni.net serves images as application/octet-stream: set the type from the extension
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request())
         val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
@@ -120,7 +126,6 @@ internal class AinzScans(context: MangaLoaderContext) :
     }
 
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-        // /updates lists series by newest chapter, as the site's Updates page does
         if (order == SortOrder.UPDATED && filter.query.isNullOrBlank() && filter.tags.isEmpty() && filter.states.isEmpty()) {
             return getUpdatesPage(page, filter)
         }
@@ -353,10 +358,7 @@ internal class AinzScans(context: MangaLoaderContext) :
         }
     }
 
-    // The API hands out uploads on adminv2.ainzscans01.com, which no longer resolves;
-    // the site serves the same /api/uploads/ paths itself.
     private fun onSiteDomain(url: String): String {
-        // some covers come back as bare paths (/api/uploads/...)
         if (url.startsWith("/")) return "https://$domain$url"
         val httpUrl = url.toHttpUrlOrNull() ?: return url
         if (!httpUrl.encodedPath.startsWith("/api/uploads/")) return url
