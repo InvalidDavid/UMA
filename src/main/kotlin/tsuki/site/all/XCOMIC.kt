@@ -585,18 +585,25 @@ internal class XCOMIC(context: MangaLoaderContext) :
         all.sortedBy { it.number }
     }
 
-    // short chapter codes can collide under generateUid; re-id only the duplicates
     private fun List<MangaChapter>.withUniqueIds(): List<MangaChapter> {
-        val seen = HashSet<Long>(size * 2)
+        val winnerUrlById = groupBy { it.id }
+            .filterValues { it.size > 1 }
+            .mapValues { (_, group) -> group.minOf { it.url } }
+
         return map { ch ->
-            if (seen.add(ch.id)) {
-                ch
+            val winnerUrl = winnerUrlById[ch.id]
+            if (winnerUrl != null && winnerUrl != ch.url) {
+                ch.copy(id = strongId(ch.url))
             } else {
-                val digest = MessageDigest.getInstance("SHA-256").digest(ch.url.toByteArray())
-                val strong = digest.take(8).fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }
-                ch.copy(id = generateUid(strong)).also { seen.add(it.id) }
+                ch
             }
         }
+    }
+
+    private fun strongId(url: String): Long {
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+        val strong = digest.take(8).fold(0L) { acc, b -> (acc shl 8) or (b.toLong() and 0xFF) }
+        return generateUid(strong)
     }
 
     private data class ChapterPage(val chapters: List<MangaChapter>, val total: Int?, val hasNext: Boolean)
