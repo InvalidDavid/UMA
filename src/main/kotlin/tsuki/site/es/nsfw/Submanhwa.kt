@@ -127,9 +127,10 @@ internal class Submanhwa(context: MangaLoaderContext) :
     private suspend fun parseLatestList(page: Int): List<Manga> {
         if (page == 1 || latestCache.isEmpty()) {
             val doc = webClient.httpGet("https://$domain").parseHtml()
-            latestCache = doc.select("article.up-card").mapNotNull { element ->
-                val a = element.selectFirst("a.up-title") ?: element.selectFirst("a") ?: return@mapNotNull null
-                element.toManga(a.text().trim(), a.absUrl("href"))
+            // each card is one link to the series, with the title in a div under the cover
+            latestCache = doc.select("a.up-card").mapNotNull { a ->
+                val title = a.selectFirst(".up-title")?.text()?.trim().orEmpty().ifEmpty { a.attr("title").trim() }
+                a.toManga(title, a.absUrl("href"))
             }.distinctBy { it.id }
         }
         return latestCache.drop((page - 1) * pageSize).take(pageSize)
