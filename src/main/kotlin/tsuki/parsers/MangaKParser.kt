@@ -20,6 +20,7 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.nullIfEmpty
 import tsuki.util.oneOrThrowIfMany
@@ -38,6 +39,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.EnumSet
 import java.util.Locale
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -331,6 +333,15 @@ internal abstract class MangaKParser(
                 source = source,
             )
         }.reversed()
+    }
+
+    // /titles/<id>-<slug>: the default resolver would keep the whole path as the url, and the API wants the id
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val segments = link.pathSegments.filter { it.isNotEmpty() }
+        if (segments.firstOrNull() != "titles") return null
+        val id = segments.getOrNull(1)?.substringBefore('-')?.nullIfEmpty() ?: return null
+        return webClient.httpGet("$apiUrl/titles/$id").parseJson()
+            .getJSONObject("data").getJSONObject("title").toManga()
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
