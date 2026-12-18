@@ -8,4 +8,4 @@ import tsuki.model.MangaParserSource
 
 @MangaSourceParser("KIRYUU", "Kiryuu", "id")
 internal class Kiryuu(context: MangaLoaderContext) :
-    NatsuParser(context, MangaParserSource.KIRYUU, "v7.kiryuu.to")
+    NatsuParser(context, MangaParserSource.KIRYUU, "v8.kiryuu.to")

@@ -113,7 +113,7 @@ data class WebHomeView(
 
 @Serializable
 data class FeaturedUpdate(
-    @ProtoNumber(2) val title: UpdatedTitle,
+    @ProtoNumber(2) val title: UpdatedTitle? = null,
 )
 
 @Serializable

@@ -869,8 +869,10 @@ internal class NHentaiParser(context: MangaLoaderContext) :
             }
             filter.tags.forEach { tag ->
                 if (isNotEmpty()) append(" ")
-                append("tag:\"")
-                append(tag.key)
+                val type = tag.key.substringBefore(':', "")
+                if (type.isNotEmpty()) append(type).append(':')
+                append("\"")
+                append(tag.key.substringAfter(':'))
                 append("\"")
             }
             if (lang != null) {
@@ -1042,7 +1044,7 @@ internal class NHentaiParser(context: MangaLoaderContext) :
             rating = RATING_UNKNOWN,
             contentRating = ContentRating.ADULT,
             coverUrl = "$thumbServer/$coverPath",
-            largeCoverUrl = "$imageServer/$coverPath",
+            largeCoverUrl = "$thumbServer/$coverPath",
             tags = tags,
             state = null,
             authors = setOfNotNull(author.ifBlank { null }),

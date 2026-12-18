@@ -26,6 +26,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.util.EnumSet
+import java.util.Locale
 
 private val KNOWN_LOCALES = listOf("en", "ja", "zh", "zh-tw", "ko")
 
@@ -150,8 +151,32 @@ abstract class PixivParser(
             isMultipleTagsSupported = true,
         )
 
+    @Volatile
+    private var tagsCache: Set<MangaTag>? = null
+
     override suspend fun getFilterOptions(): MangaListFilterOptions =
-        MangaListFilterOptions()
+        MangaListFilterOptions(availableTags = tagsCache ?: fetchPopularTags().also { tagsCache = it })
+
+    // Pixiv has no fixed genre list; offer the current popular manga tags, named in the source's language
+    private suspend fun fetchPopularTags(): Set<MangaTag> {
+        val lang = source.locale.substringBefore('_')
+        val body = apiGet("/ajax/top/manga?mode=all&lang=$lang").optJSONObject("body") ?: return emptySet()
+        val tags = body.optJSONObject("page")?.optJSONArray("tags") ?: return emptySet()
+        val translations = body.optJSONObject("tagTranslation")
+        val named = (0 until tags.length()).mapNotNull { i ->
+            val tag = tags.optJSONObject(i)?.optString("tag")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val title = translations?.optJSONObject(tag)?.optString(lang)?.takeIf { it.isNotBlank() } ?: tag
+            tag to title.replaceFirstChar { it.titlecase(Locale.ROOT) }
+        }.distinctBy { it.first }
+        // different tags can share a translation; keep the original tag visible then
+        val repeated = named.groupingBy { it.second }.eachCount().filterValues { it > 1 }.keys
+        return named.mapTo(LinkedHashSet()) { (tag, title) ->
+            MangaTag(title = if (title in repeated && title != tag) "$title ($tag)" else title, key = tag, source = source)
+        }
+    }
+
+    private fun JSONObject.optUrl(key: String): String? =
+        (opt(key) as? String)?.takeIf { it.startsWith("http") }
 
     private suspend fun apiGet(path: String): JSONObject {
         val url = (baseUrl + path).toHttpUrlOrNull()
@@ -176,9 +201,10 @@ abstract class PixivParser(
         val detailsJson = apiGet(detailsUrl)
         val illustsArray = detailsJson.optJSONObject("body")?.optJSONArray("illust_details")
             ?: return emptyList()
+        // chapters of one series all map to the series entry
         return (0 until illustsArray.length()).mapNotNull { i ->
             illustsArray.getJSONObject(i).toMangaIllust()
-        }
+        }.distinctBy { it.id }
     }
 
     private suspend fun fetchLatest(page: Int): List<Manga> {
@@ -187,10 +213,10 @@ abstract class PixivParser(
             ?: return emptyList()
         return (0 until illustsArray.length()).mapNotNull { i ->
             illustsArray.getJSONObject(i).toMangaIllust()
-        }
+        }.distinctBy { it.id }
     }
 
-    private suspend fun searchManga(query: String, page: Int): List<Manga> {
+    private suspend fun searchManga(query: String, page: Int, mode: String = "s_tc"): List<Manga> {
         val target = PixivTarget.fromUri(query) ?: PixivTarget.fromSearchQuery(query)
         when (target) {
             is PixivTarget.Illustration -> {
@@ -209,7 +235,8 @@ abstract class PixivParser(
         }
 
         val word = query.trim()
-        val url = "/touch/ajax/search/illusts?word=${word.urlEncoded()}&s_mode=s_tc&p=$page"
+        val type = if (mode == "s_tag") "&type=manga" else ""
+        val url = "/touch/ajax/search/illusts?word=${word.urlEncoded()}&s_mode=$mode$type&p=$page"
         val json = apiGet(url)
         val illustsArray = json.optJSONObject("body")?.optJSONArray("illusts")
             ?: return emptyList()
@@ -220,7 +247,7 @@ abstract class PixivParser(
             if (obj.optString("type") == "2") continue
             results.add(obj)
         }
-        return results.mapNotNull { it.toMangaIllust() }
+        return results.mapNotNull { it.toMangaIllust() }.distinctBy { it.id }
     }
 
     private fun String.urlEncoded(): String = java.net.URLEncoder.encode(this, "UTF-8")
@@ -229,6 +256,10 @@ abstract class PixivParser(
         val query = filter.query?.trim() ?: ""
         if (query.isNotBlank()) {
             return searchManga(query, page)
+        }
+        // tag search: words separated by spaces must all match
+        if (filter.tags.isNotEmpty()) {
+            return searchManga(filter.tags.joinToString(" ") { it.key }, page, mode = "s_tag")
         }
         return when (order) {
             SortOrder.POPULARITY -> fetchRanking(page)
@@ -264,8 +295,9 @@ abstract class PixivParser(
                 val series = fetchSeries(target.seriesId) ?: return manga
                 val illusts = getSeriesIllustsCached(target.seriesId) ?: emptyList()
                 val first = illusts.firstOrNull()
-                val cover = series.optString("coverImage", null)
-                    ?: first?.optString("url")
+                // coverImage is false when the series has none
+                val cover = series.optUrl("coverImage")
+                    ?: first?.optUrl("url")
                     ?: manga.coverUrl
                 val tags = illusts.flatMap { obj ->
                     val arr = obj.optJSONArray("tags") ?: return@flatMap emptyList()
@@ -361,14 +393,22 @@ abstract class PixivParser(
 
     private suspend fun getSeriesIllustsCached(seriesId: String): List<JSONObject>? {
         val result = mutableListOf<JSONObject>()
+        val seen = HashSet<String>()
         var lastOrder = 0
         while (true) {
             val json = apiGet("/touch/ajax/illust/series_content/$seriesId?last_order=$lastOrder")
             val arr = json.optJSONObject("body")?.optJSONArray("series_contents") ?: break
             if (arr.length() == 0) break
+            // with deleted chapters in a series, a later batch repeats ones already read
+            var added = 0
             for (i in 0 until arr.length()) {
-                result.add(arr.getJSONObject(i))
+                val obj = arr.getJSONObject(i)
+                if (seen.add(obj.optString("id"))) {
+                    result.add(obj)
+                    added++
+                }
             }
+            if (added == 0) break
             lastOrder += arr.length()
         }
         return result.takeIf { it.isNotEmpty() }
@@ -397,7 +437,8 @@ abstract class PixivParser(
         val authors = setOfNotNull(optJSONObject("author_details")?.optString("user_name"))
         return Manga(
             id = generateUid(url),
-            title = optString("title", "(null)"),
+            // a series entry is named after the series, not the chapter it was found through
+            title = series?.optString("title")?.takeIf { it.isNotBlank() } ?: optString("title", "(null)"),
             altTitles = emptySet(),
             url = url,
             publicUrl = baseUrl + url,
@@ -425,7 +466,7 @@ abstract class PixivParser(
             publicUrl = baseUrl + url,
             rating = RATING_UNKNOWN,
             contentRating = ContentRating.SAFE,
-            coverUrl = optString("coverImage", ""),
+            coverUrl = optUrl("coverImage").orEmpty(),
             tags = emptySet(),
             state = null,
             authors = emptySet(),

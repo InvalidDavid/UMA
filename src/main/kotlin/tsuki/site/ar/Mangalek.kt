@@ -26,7 +26,7 @@ import java.util.Locale
 
 @MangaSourceParser("MANGALEK", "Mangalek", "ar")
 internal class Mangalek(context: MangaLoaderContext) :
-    MadaraParser(context, MangaParserSource.MANGALEK, "mangalik.net") {
+    MadaraParser(context, MangaParserSource.MANGALEK, "mangaleknet.com") {
 
     override val datePattern = "MMMM dd, yyyy"
     override val stylePage = ""
@@ -41,7 +41,7 @@ internal class Mangalek(context: MangaLoaderContext) :
 
     override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
         super.onCreateConfig(keys)
-        keys.add(userAgentKey)
+        keys.remove(userAgentKey)
     }
 
     override fun parseChapterDate(dateFormat: DateFormat, date: String?): Long {
