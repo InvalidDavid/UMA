@@ -48,7 +48,7 @@ private val CHAPTER_NUMBER_REGEX = Regex("""(\d+(?:\.\d+)?)""")
 internal class MangasOriginesFr(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.MANGASORIGINESFR, PAGE_SIZE) {
 
-    override val configKeyDomain = ConfigKey.Domain("mangas-origines.fr")
+    override val configKeyDomain = ConfigKey.Domain("mangaskai.com")
 
     private val frenchCollator = Collator.getInstance(Locale.FRENCH).apply {
         strength = Collator.PRIMARY
@@ -63,6 +63,7 @@ internal class MangasOriginesFr(context: MangaLoaderContext) :
     override val availableSortOrders: Set<SortOrder> = EnumSet.of(
         SortOrder.UPDATED,
         SortOrder.POPULARITY,
+        SortOrder.POPULARITY_WEEK,
         SortOrder.RATING,
         SortOrder.ALPHABETICAL,
     )
@@ -120,9 +121,8 @@ internal class MangasOriginesFr(context: MangaLoaderContext) :
         }
 
         val sorted = when (order) {
-            SortOrder.POPULARITY -> filtered.sortedWith(
-                compareByDescending<Entry> { it.weekViews }.thenByDescending { it.views }
-            )
+            SortOrder.POPULARITY -> filtered.sortedByDescending { it.views }
+            SortOrder.POPULARITY_WEEK -> filtered.sortedByDescending { it.weekViews }
             SortOrder.RATING -> filtered.sortedWith(
                 compareByDescending<Entry> { it.rating }.thenByDescending { it.views }
             )
