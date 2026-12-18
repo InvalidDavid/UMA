@@ -24,18 +24,22 @@ import tsuki.util.json.mapJSONToSet
 import tsuki.util.nl2br
 import tsuki.util.parseHtml
 import tsuki.util.parseJsonArray
+import tsuki.util.parseRaw
 import tsuki.util.toTitleCase
 
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.EnumSet
 import java.util.Locale
@@ -52,8 +56,7 @@ internal class InkStory(context: MangaLoaderContext) :
             SortOrder.NEWEST,
         )
 
-    override val defaultSortOrder: SortOrder
-        get() = SortOrder.POPULARITY
+    override val defaultSortOrder = SortOrder.POPULARITY
 
     override val configKeyDomain = ConfigKey.Domain("inkstory.net")
 
@@ -81,58 +84,41 @@ internal class InkStory(context: MangaLoaderContext) :
     }
 
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-        val url = "https://$domain/content".toHttpUrl().newBuilder()
-            .addQueryParameter("page", page.toString())
-        if (!filter.query.isNullOrEmpty()) {
-            url.addQueryParameter("search", filter.query)
-        } else {
-            url.addQueryParameter(
-                "sort",
-                when (order) {
-                    SortOrder.UPDATED -> "latestChapterAt"
-                    SortOrder.POPULARITY -> "viewsCount"
-                    SortOrder.RATING -> "averageRating"
-                    SortOrder.NEWEST -> "createdAt"
-                    else -> throw IllegalArgumentException("Unsupported $order")
-                },
-            )
-            if (filter.tags.isNotEmpty()) {
-                url.addQueryParameter("labelsInclude", filter.tags.toJsonArray { it.key })
-                if (filter.tags.size > 1) url.addQueryParameter("strictLabelEqual", "true")
-            }
-            if (filter.tagsExclude.isNotEmpty()) {
-                url.addQueryParameter("labelsExclude", filter.tagsExclude.toJsonArray { it.key })
-            }
-            if (filter.states.isNotEmpty()) {
-                url.addQueryParameter(
-                    "status",
-                    filter.states.toJsonArray {
-                        when (it) {
-                            MangaState.ONGOING -> "ONGOING"
-                            MangaState.FINISHED -> "DONE"
-                            MangaState.PAUSED -> "FROZEN"
-                            MangaState.UPCOMING -> "ANNOUNCE"
-                            else -> throw IllegalArgumentException("$it not supported")
-                        }
-                    },
-                )
-            }
-            if (filter.contentRating.isNotEmpty()) {
-                val statuses = filter.contentRating.flatMap {
-                    when (it) {
-                        ContentRating.SAFE -> listOf("SAFE")
-                        ContentRating.SUGGESTIVE -> listOf("UNSAFE", "EROTIC")
-                        ContentRating.ADULT -> listOf("PORNOGRAPHIC")
-                    }
+        val input = catalogueInput(
+            size = 40,
+            page = page,
+            sort = when (order) {
+                SortOrder.UPDATED -> "latestChapterAt"
+                SortOrder.POPULARITY -> "viewsCount"
+                SortOrder.RATING -> "averageRating"
+                SortOrder.NEWEST -> "createdAt"
+                else -> "viewsCount"
+            },
+            orderBy = "desc",
+            search = filter.query?.takeIf { it.isNotBlank() },
+            labelsInclude = filter.tags.map { it.key }.takeIf { it.isNotEmpty() },
+            labelsExclude = filter.tagsExclude.map { it.key }.takeIf { it.isNotEmpty() },
+            strictLabelEqual = if (filter.tags.size > 1) true else null,
+            status = filter.states.mapNotNull {
+                when (it) {
+                    MangaState.ONGOING -> "ONGOING"
+                    MangaState.FINISHED -> "DONE"
+                    MangaState.PAUSED -> "FROZEN"
+                    MangaState.UPCOMING -> "ANNOUNCE"
+                    else -> null
                 }
-                url.addQueryParameter("contentStatus", statuses.toJsonArray { it })
-            }
-        }
-        val data = loadRouterData(url.build().toString())
-        val books = data.findFirst { it is JSONObject && it.has("total") && it.optJSONArray("books") != null }
-            as? JSONObject ?: return emptyList()
-        val array = books.getJSONArray("books")
-        return (0 until array.length()).mapNotNull { array.optJSONObject(it)?.toManga() }
+            }.takeIf { it.isNotEmpty() },
+            contentStatus = filter.contentRating.flatMap {
+                when (it) {
+                    ContentRating.SAFE -> listOf("SAFE")
+                    ContentRating.SUGGESTIVE -> listOf("UNSAFE", "EROTIC")
+                    ContentRating.ADULT -> listOf("PORNOGRAPHIC")
+                }
+            }.takeIf { it.isNotEmpty() },
+        )
+        val result = serverFnJson(FN_CATALOGUE, input) ?: return emptyList()
+        val books = result.optJSONArray("books") ?: return emptyList()
+        return (0 until books.length()).mapNotNull { books.optJSONObject(it)?.toManga() }
     }
 
     override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
@@ -158,76 +144,52 @@ internal class InkStory(context: MangaLoaderContext) :
     }
 
     override suspend fun getDetails(manga: Manga): Manga {
-        val key = manga.url.removePrefix("/content/").trim('/')
-        val data = loadRouterData("https://$domain/content/$key")
-        val book = data.findFirst {
-            it is JSONObject && it.optJSONArray("labels") != null && it.optJSONObject("name") != null &&
-                (it.optString("slug") == key || it.optString("id") == key)
-        } as? JSONObject ?: return manga
-        val slug = book.getString("slug")
+        val slug = manga.url.removePrefix("/content/").trim('/')
+        val book = serverFnJson(FN_BOOK, JSONObject().put("slug", slug).put("createView", false))
+            ?: return manga
+        val actualSlug = book.optString("slug").ifEmpty { slug }
+        val bookId = book.optString("id").ifEmpty { slug }
         val base = book.toManga()
+
+        val chaptersResult = serverFnJson(FN_CHAPTERS, bookId)
+        val chapters = chaptersResult?.let { parseChapters(it, actualSlug) } ?: emptyList()
+
         return base.copy(
-            tags = book.getJSONArray("labels").mapJSONToSet { it.toMangaTag() },
-            authors = book.optJSONArray("relations")?.let { relations ->
-                (0 until relations.length()).mapNotNullTo(LinkedHashSet()) { i ->
-                    val relation = relations.optJSONObject(i)
-                    if (relation?.getStringOrNull("type") == "AUTHOR") {
-                        relation.optJSONObject("publisher")?.getStringOrNull("name")
-                    } else {
-                        null
-                    }
+            tags = book.optJSONArray("labels")?.let { arr ->
+                (0 until arr.length()).mapNotNullTo(HashSet()) { i ->
+                    val label = arr.optJSONObject(i) ?: return@mapNotNullTo null
+                    MangaTag(
+                        title = label.getString("name").toTitleCase(sourceLocale),
+                        key = label.getString("id"),
+                        source = source,
+                    )
+                }
+            }.orEmpty(),
+            authors = book.optJSONArray("relations")?.let { arr ->
+                (0 until arr.length()).mapNotNullTo(LinkedHashSet()) { i ->
+                    val rel = arr.optJSONObject(i) ?: return@mapNotNullTo null
+                    if (rel.optString("type") == "AUTHOR") {
+                        rel.optJSONObject("publisher")?.getStringOrNull("name")
+                    } else null
                 }
             }.orEmpty(),
             description = book.getStringOrNull("description")?.nl2br(),
-            chapters = getChapters(slug),
+            chapters = chapters,
         )
     }
 
-    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val chapterId = chapter.url.trimEnd('/').substringAfterLast('/')
-        val data = loadRouterData(chapter.url.toAbsoluteChapterUrl())
-        val pagesHolder = data.findFirst {
-            it is JSONObject && it.optString("id") == chapterId && it.optJSONArray("pages")?.isPageArray() == true
-        } ?: data.findFirst { it is JSONObject && it.optJSONArray("pages")?.isPageArray() == true }
-        val pagesArray = (pagesHolder as? JSONObject)?.getJSONArray("pages") ?: return emptyList()
-        val list = mutableListOf<Pair<Int, MangaPage>>()
-        for (i in 0 until pagesArray.length()) {
-            val jo = pagesArray.getJSONObject(i)
-            val index = jo.optInt("index", Int.MAX_VALUE)
-            val imageUrl = jo.getString("image")
-            list.add(
-                index to MangaPage(
-                    id = generateUid(jo.getString("id")),
-                    url = normalizeImageUrl(imageUrl),
-                    preview = null,
-                    source = source,
-                )
-            )
-        }
-        return list.sortedBy { it.first }.map { it.second }
-    }
-
-    private suspend fun fetchAvailableTags(): Set<MangaTag> {
-        val json = webClient.httpGet("https://$API_HOST/v2/labels").parseJsonArray()
-        return json.mapJSONToSet { it.toMangaTag() }
-    }
-
-    override suspend fun getRelatedManga(seed: Manga): List<Manga> = emptyList()
-
-    override suspend fun getPageUrl(page: MangaPage): String = page.url
-
-    private suspend fun getChapters(slug: String): List<MangaChapter> {
-        val data = loadRouterData("https://$domain/content/$slug/chapters")
-        val chapters = data.findAll { it is JSONArray && it.length() > 0 && it.isChapterArray() }
-            .maxByOrNull { (it as JSONArray).length() } as? JSONArray ?: return emptyList()
-        val items = (0 until chapters.length()).map { chapters.getJSONObject(it) }.distinctBy { it.getString("id") }
+    private fun parseChapters(result: JSONObject, slug: String): List<MangaChapter> {
+        val chaptersArr = result.optJSONArray("chapters") ?: return emptyList()
+        val items = (0 until chaptersArr.length())
+            .mapNotNull { chaptersArr.optJSONObject(it) }
+            .distinctBy { it.optString("id") }
         val multipleBranches = items.mapTo(HashSet()) { it.optString("branchId") }.size > 1
         return items.map { jo ->
             val id = jo.getString("id")
             val publisher = jo.getStringOrNull("publisherNames")
             MangaChapter(
                 id = generateUid(id),
-                title = jo.getStringOrNull("name"),
+                title = jo.getStringOrNull("title"),
                 number = jo.optDouble("number", 0.0).toFloat(),
                 volume = jo.optInt("volume", 0),
                 url = "/content/$slug/$id",
@@ -239,91 +201,96 @@ internal class InkStory(context: MangaLoaderContext) :
         }.sortedWith(compareBy({ it.volume }, { it.number }))
     }
 
-    private suspend fun loadRouterData(url: String): Any? {
-        val doc = webClient.httpGet(url).parseHtml()
-        val script = doc.select("script").map { it.data() }.firstOrNull { it.contains("matches:") } ?: return null
-        val start = script.indexOf("={manifest:").takeIf { it >= 0 }?.plus(1)
-            ?: return null
-        return SerovalReader(script, start).read()
+    override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
+        val chapterId = chapter.url.trimEnd('/').substringAfterLast('/')
+        val result = serverFnJson(FN_CHAPTER, JSONObject().put("id", chapterId).put("createView", false))
+            ?: return emptyList()
+        val pages = result.optJSONArray("pages") ?: return emptyList()
+        val list = mutableListOf<Pair<Int, MangaPage>>()
+        for (i in 0 until pages.length()) {
+            val jo = pages.optJSONObject(i) ?: continue
+            val index = jo.optInt("index", Int.MAX_VALUE)
+            val imageUrl = jo.getString("image")
+            list.add(
+                index to MangaPage(
+                    id = generateUid(jo.optString("id").ifEmpty { imageUrl }),
+                    url = normalizeImageUrl(imageUrl),
+                    preview = null,
+                    source = source,
+                )
+            )
+        }
+        return list.sortedBy { it.first }.map { it.second }
     }
 
-    private fun String.toAbsoluteChapterUrl(): String =
-        if (startsWith("/")) "https://$domain$this" else this
-
-    private fun JSONArray.isPageArray(): Boolean =
-        length() > 0 && optJSONObject(0)?.let { it.has("image") && it.has("index") } == true
-
-    private fun JSONArray.isChapterArray(): Boolean {
-        for (i in 0 until length()) {
-            val jo = optJSONObject(i) ?: return false
-            if (!jo.has("bookId") || !jo.has("number") || !jo.has("branchId")) return false
-        }
-        return true
+    override suspend fun getRelatedManga(seed: Manga): List<Manga> {
+        val slug = seed.url.removePrefix("/content/").trim('/')
+        val book = serverFnJson(FN_BOOK, JSONObject().put("slug", slug).put("createView", false))
+            ?: return emptyList()
+        val bookId = book.optString("id").ifEmpty { slug }
+        val input = catalogueInput(size = 20, page = 0, relatedBookId = bookId)
+        val result = serverFnJson(FN_CATALOGUE, input) ?: return emptyList()
+        val books = result.optJSONArray("books") ?: return emptyList()
+        return (0 until books.length()).mapNotNull { books.optJSONObject(it)?.toManga() }
     }
 
-    private fun Any?.findFirst(predicate: (Any) -> Boolean): Any? {
-        when (this) {
-            is JSONObject -> {
-                if (predicate(this)) return this
-                for (key in keys()) opt(key).findFirst(predicate)?.let { return it }
-            }
+    override suspend fun getPageUrl(page: MangaPage): String = page.url
 
-            is JSONArray -> {
-                if (predicate(this)) return this
-                for (i in 0 until length()) opt(i).findFirst(predicate)?.let { return it }
-            }
-        }
-        return null
+    private suspend fun fetchAvailableTags(): Set<MangaTag> {
+        val json = webClient.httpGet("https://$API_HOST/v2/labels").parseJsonArray()
+        return json.mapJSONToSet { it.toMangaTag() }
     }
 
-    private fun Any?.findAll(predicate: (Any) -> Boolean): List<Any> {
-        val out = ArrayList<Any>()
-        fun walk(node: Any?) {
-            when (node) {
-                is JSONObject -> {
-                    if (predicate(node)) out.add(node)
-                    for (key in node.keys()) walk(node.opt(key))
-                }
-
-                is JSONArray -> {
-                    if (predicate(node)) out.add(node)
-                    for (i in 0 until node.length()) walk(node.opt(i))
-                }
-            }
-        }
-        walk(this)
-        return out
+    private fun catalogueInput(
+        size: Int,
+        page: Int,
+        sort: String? = null,
+        orderBy: String? = null,
+        search: String? = null,
+        relatedBookId: String? = null,
+        labelsInclude: List<String>? = null,
+        labelsExclude: List<String>? = null,
+        strictLabelEqual: Boolean? = null,
+        status: List<String>? = null,
+        contentStatus: List<String>? = null,
+    ): JSONObject = JSONObject().apply {
+        put("size", size)
+        put("page", page)
+        sort?.let { put("sort", it) }
+        orderBy?.let { put("orderBy", it) }
+        put("readingRestriction", JSONArray(listOf("NONE", "AUTHORIZED_ONLY", "LIBRARY_ONLY")))
+        search?.let { put("search", it) }
+        relatedBookId?.let { put("relatedBookId", it) }
+        labelsInclude?.takeIf { it.isNotEmpty() }?.let { put("labelsInclude", JSONArray(it)) }
+        labelsExclude?.takeIf { it.isNotEmpty() }?.let { put("labelsExclude", JSONArray(it)) }
+        strictLabelEqual?.let { put("strictLabelEqual", it) }
+        status?.takeIf { it.isNotEmpty() }?.let { put("status", JSONArray(it)) }
+        contentStatus?.takeIf { it.isNotEmpty() }?.let { put("contentStatus", JSONArray(it)) }
     }
 
-    private fun <T> Collection<T>.toJsonArray(transform: (T) -> String): String =
-        JSONArray(map(transform)).toString()
-
-    private fun String?.toMangaState() =
-        when (this?.uppercase(Locale.ROOT)) {
-            "DONE" -> MangaState.FINISHED
-            "ONGOING" -> MangaState.ONGOING
-            "FROZEN" -> MangaState.PAUSED
-            "ANNOUNCE" -> MangaState.UPCOMING
-            else -> null
-        }
-
-    private fun String?.isNsfw() =
-        this.equals("EROTIC", ignoreCase = true) ||
-                this.equals("PORNOGRAPHIC", ignoreCase = true)
-
-    private fun JSONObject.toMangaTag() =
-        MangaTag(
-            title = getString("name").toTitleCase(sourceLocale),
-            key = getString("id"),
-            source = source,
-        )
+    private suspend fun serverFnJson(id: String, data: Any?): JSONObject? {
+        val url = "https://$domain/_serverFn/$id".toHttpUrl().newBuilder()
+            .addQueryParameter("payload", serovalPayload(data))
+            .build()
+        val headers = getRequestHeaders().newBuilder()
+            .set("Accept", "application/json")
+            .set("x-tsr-serverFn", "true")
+            .build()
+        val response = webClient.httpGet(url.toString(), headers)
+        val body = response.parseRaw()
+        val root = JSONObject(body)
+        return root.serverFnResult() as? JSONObject
+    }
 
     private fun JSONObject.toManga(): Manga {
-        val slug = getString("slug")
-        val name = getJSONObject("name")
-        val title = name.getStringOrNull("ru") ?: name.getStringOrNull("en") ?: name.getStringOrNull("original") ?: slug
+        val slug = optString("slug").ifEmpty { optString("id") }
+        val name = optJSONObject("name") ?: JSONObject()
+        val title = name.getStringOrNull("ru")
+            ?: name.getStringOrNull("en")
+            ?: name.getStringOrNull("original")
+            ?: slug
         return Manga(
-            id = generateUid(getString("id")),
+            id = generateUid(optString("id").ifEmpty { slug }),
             title = title,
             altTitles = setOfNotNull(name.getStringOrNull("en"), name.getStringOrNull("original"))
                 .filterTo(LinkedHashSet()) { it != title },
@@ -339,202 +306,114 @@ internal class InkStory(context: MangaLoaderContext) :
         )
     }
 
-    /**
-     * Reads the seroval payload TanStack Start embeds in each page. Values it can't express
-     * (functions, streams) become null.
-     */
-    private class SerovalReader(private val s: String, private var i: Int) {
+    private fun JSONObject.toMangaTag() = MangaTag(
+        title = getString("name").toTitleCase(sourceLocale),
+        key = getString("id"),
+        source = source,
+    )
 
-        private val refs = HashMap<Int, Any?>()
-
-        fun read(): Any? = value()
-
-        private fun value(): Any? {
-            skipSpace()
-            if (i >= s.length) return JSONObject.NULL
-            val c = s[i]
-            return when {
-                c == '{' -> obj()
-                c == '[' -> array()
-                c == '"' -> string()
-                c == '!' && i + 1 < s.length && (s[i + 1] == '0' || s[i + 1] == '1') -> {
-                    val result = s[i + 1] == '0'
-                    i += 2
-                    result
-                }
-
-                c == '-' || c.isDigit() -> number()
-                s.startsWith("\$R[", i) -> ref()
-                s.startsWith("null", i) -> {
-                    i += 4
-                    JSONObject.NULL
-                }
-
-                s.startsWith("void 0", i) -> {
-                    i += 6
-                    JSONObject.NULL
-                }
-
-                else -> {
-                    skipExpression()
-                    JSONObject.NULL
-                }
-            }
-        }
-
-        private fun ref(): Any? {
-            i += 3
-            val start = i
-            while (i < s.length && s[i].isDigit()) i++
-            val index = s.substring(start, i).toIntOrNull()
-            if (i < s.length && s[i] == ']') i++
-            skipSpace()
-            if (i < s.length && s[i] == '=' && s.getOrNull(i + 1) != '=' && s.getOrNull(i + 1) != '>') {
-                i++
-                val result = value()
-                if (index != null) refs[index] = result
-                return result
-            }
-            if (i < s.length && (s[i] == '.' || s[i] == '(')) {
-                skipExpression()
-                return JSONObject.NULL
-            }
-            return index?.let { refs[it] } ?: JSONObject.NULL
-        }
-
-        private fun obj(): JSONObject {
-            val result = JSONObject()
-            i++
-            while (i < s.length) {
-                skipSpace()
-                if (i >= s.length) break
-                if (s[i] == '}') {
-                    i++
-                    break
-                }
-                if (s[i] == ',') {
-                    i++
-                    continue
-                }
-                val key = if (s[i] == '"') string() else identifier()
-                skipSpace()
-                if (key.isEmpty() || i >= s.length || s[i] != ':') {
-                    skipExpression()
-                    continue
-                }
-                i++
-                result.put(key, value())
-            }
-            return result
-        }
-
-        private fun array(): JSONArray {
-            val result = JSONArray()
-            i++
-            var expectValue = true
-            while (i < s.length) {
-                skipSpace()
-                if (i >= s.length) break
-                when (s[i]) {
-                    ']' -> {
-                        i++
-                        return result
-                    }
-
-                    ',' -> {
-                        if (expectValue) result.put(JSONObject.NULL)
-                        i++
-                        expectValue = true
-                    }
-
-                    else -> {
-                        result.put(value())
-                        expectValue = false
-                    }
-                }
-            }
-            return result
-        }
-
-        private fun string(): String {
-            val quote = s[i++]
-            val sb = StringBuilder()
-            while (i < s.length) {
-                val c = s[i++]
-                when {
-                    c == quote -> break
-                    c == '\\' && i < s.length -> {
-                        when (val e = s[i++]) {
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000C')
-                            'u' -> {
-                                sb.append(s.substring(i, minOf(i + 4, s.length)).toIntOrNull(16)?.toChar() ?: '?')
-                                i += 4
-                            }
-
-                            'x' -> {
-                                sb.append(s.substring(i, minOf(i + 2, s.length)).toIntOrNull(16)?.toChar() ?: '?')
-                                i += 2
-                            }
-
-                            else -> sb.append(e)
-                        }
-                    }
-
-                    else -> sb.append(c)
-                }
-            }
-            return sb.toString()
-        }
-
-        private fun number(): Any {
-            val start = i
-            i++
-            while (i < s.length && (s[i].isLetterOrDigit() || s[i] == '.' || s[i] == '+' || s[i] == '-')) i++
-            val text = s.substring(start, i)
-            return text.toLongOrNull() ?: text.toDoubleOrNull() ?: JSONObject.NULL
-        }
-
-        private fun identifier(): String {
-            val start = i
-            while (i < s.length && (s[i].isLetterOrDigit() || s[i] == '_' || s[i] == '$')) i++
-            return s.substring(start, i)
-        }
-
-        private fun skipSpace() {
-            while (i < s.length && s[i].isWhitespace()) i++
-        }
-
-        private fun skipExpression() {
-            var depth = 0
-            while (i < s.length) {
-                when (val c = s[i]) {
-                    '"', '\'', '`' -> {
-                        i++
-                        while (i < s.length && s[i] != c) {
-                            if (s[i] == '\\') i++
-                            i++
-                        }
-                    }
-
-                    '(', '[', '{' -> depth++
-                    ')', ']', '}' -> {
-                        if (depth == 0) return
-                        depth--
-                    }
-
-                    ',' -> if (depth == 0) return
-                }
-                i++
-            }
-        }
+    private fun String?.toMangaState() = when (this?.uppercase(Locale.ROOT)) {
+        "DONE" -> MangaState.FINISHED
+        "ONGOING" -> MangaState.ONGOING
+        "FROZEN" -> MangaState.PAUSED
+        "ANNOUNCE" -> MangaState.UPCOMING
+        else -> null
     }
 
+    private fun String?.isNsfw() =
+        this.equals("EROTIC", ignoreCase = true) || this.equals("PORNOGRAPHIC", ignoreCase = true)
+
+    // ---------- Interceptor: Anubis + image XOR ----------
+
+    @Volatile
+    private var anubisPassedAt: Long = 0L
+
     override fun intercept(chain: Interceptor.Chain): Response {
-        val response = chain.proceed(chain.request())
+        val request = chain.request()
+
+        val response: Response = if (request.url.host == domain) {
+            val r = chain.proceed(request)
+            if (r.isAnubis()) {
+                r.close()
+                synchronized(this) {
+                    val now = System.currentTimeMillis()
+                    if (anubisPassedAt < now - 1000) {
+                        passAnubis(chain)
+                        anubisPassedAt = now
+                    }
+                }
+                val retry = chain.proceed(request)
+                if (retry.isAnubis()) {
+                    retry.close()
+                    throw IOException("Пройдите проверку в WebView")
+                }
+                retry
+            } else {
+                r
+            }
+        } else {
+            chain.proceed(request)
+        }
+
+        return handleImageXor(response)
+    }
+
+    private fun Response.isAnubis(): Boolean {
+        if (header("Content-Type")?.startsWith("text/html") != true) return false
+        return peekBody(64 * 1024L).string().contains("anubis_version")
+    }
+
+    private fun passAnubis(chain: Interceptor.Chain) {
+        val challengeUrl = "https://$domain/".toHttpUrl()
+        val challengeRequest = Request.Builder()
+            .url(challengeUrl)
+            .headers(getRequestHeaders())
+            .build()
+        val challengeResponse = chain.proceed(challengeRequest)
+        val challengeDoc = challengeResponse.parseHtml()
+        challengeResponse.close()
+
+        val script = challengeDoc.selectFirst("script#anubis_challenge")?.data()
+            ?: throw IOException("Пройдите проверку в WebView")
+        val json = JSONObject(script)
+        val challenge = json.getJSONObject("challenge")
+        val id = challenge.getString("id")
+        val method = challenge.getString("method")
+        val randomData = challenge.getString("randomData")
+        val difficulty = challenge.getInt("difficulty")
+        if (method !in setOf("fast", "slow")) throw IOException("Пройдите проверку в WebView")
+
+        val prefix = "0".repeat(difficulty)
+        var nonce = 0L
+        var hash: String
+        val startTime = System.currentTimeMillis()
+        while (true) {
+            hash = sha256Hex("$randomData$nonce")
+            if (hash.startsWith(prefix)) break
+            nonce++
+        }
+        val elapsed = System.currentTimeMillis() - startTime
+
+        val passUrl = "https://$domain/.within.website/x/cmd/anubis/api/pass-challenge".toHttpUrl().newBuilder()
+            .addQueryParameter("id", id)
+            .addQueryParameter("response", hash)
+            .addQueryParameter("nonce", nonce.toString())
+            .addQueryParameter("redir", "https://$domain/")
+            .addQueryParameter("elapsedTime", elapsed.toString())
+            .build()
+        val passRequest = Request.Builder()
+            .url(passUrl)
+            .headers(getRequestHeaders())
+            .build()
+        chain.proceed(passRequest).close()
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun handleImageXor(response: Response): Response {
         if (!response.isSuccessful) return response
 
         val contentType = response.body?.contentType()
@@ -641,6 +520,200 @@ internal class InkStory(context: MangaLoaderContext) :
 
     private enum class ImageCodec { SEC, XOR }
 
+    // ---------- Seroval payload / response ----------
+
+    private fun serovalPayload(data: Any?): String {
+        var nextId = 0
+
+        fun node(value: Any?): JSONObject = when (value) {
+            is JSONObject -> JSONObject().apply {
+                put("t", 10)
+                put("i", nextId++)
+                put("p", JSONObject().apply {
+                    val keys = JSONArray()
+                    val values = JSONArray()
+                    for (key in value.keys()) {
+                        keys.put(key)
+                        values.put(node(value.opt(key)))
+                    }
+                    put("k", keys)
+                    put("v", values)
+                })
+                put("o", 0)
+            }
+            is JSONArray -> JSONObject().apply {
+                put("t", 9)
+                put("i", nextId++)
+                put("a", JSONArray().apply {
+                    for (i in 0 until value.length()) {
+                        put(node(value.opt(i)))
+                    }
+                })
+                put("o", 0)
+            }
+            is String -> JSONObject().apply {
+                put("t", 1)
+                put("s", serializeString(value))
+            }
+            is Boolean -> JSONObject().apply {
+                put("t", 2)
+                put("s", if (value) 2 else 3)
+            }
+            is Number -> JSONObject().apply {
+                put("t", 0)
+                put("s", value)
+            }
+            else -> JSONObject().apply {
+                put("t", 2)
+                put("s", 0)
+            }
+        }
+
+        val wrapper = JSONObject().apply { put("data", data) }
+        return JSONObject().apply {
+            put("t", node(wrapper))
+            put("f", 127)
+            put("m", JSONArray())
+        }.toString()
+    }
+
+    private fun JSONObject.serverFnResult(): Any? {
+        val refs = HashMap<Int, Any?>()
+
+        fun decode(node: JSONObject): Any? {
+            val type = node.optInt("t", -1)
+            val value: Any? = when (type) {
+                0 -> node.opt("s")
+                1 -> deserializeString(node.optString("s"))
+                2 -> when (node.optInt("s", 0)) {
+                    2 -> true
+                    3 -> false
+                    else -> JSONObject.NULL
+                }
+                4 -> refs[node.optInt("i", -1)]
+                9 -> {
+                    val arr = JSONArray()
+                    val a = node.optJSONArray("a") ?: return arr
+                    for (i in 0 until a.length()) {
+                        arr.put(decode(a.optJSONObject(i) ?: JSONObject()) ?: JSONObject.NULL)
+                    }
+                    arr
+                }
+                10, 11 -> {
+                    val props = node.optJSONObject("p") ?: return JSONObject()
+                    val keys = props.optJSONArray("k") ?: return JSONObject()
+                    val values = props.optJSONArray("v") ?: return JSONObject()
+                    val obj = JSONObject()
+                    for (i in 0 until keys.length()) {
+                        val key = keys.optString(i)
+                        val valueNode = values.optJSONObject(i) ?: continue
+                        obj.put(key, decode(valueNode) ?: JSONObject.NULL)
+                    }
+                    obj
+                }
+                else -> JSONObject.NULL
+            }
+            val id = node.opt("i")
+            if (id is Number) refs[id.toInt()] = value
+            return value
+        }
+
+        // Response may be a seroval object node directly (with "p"), or wrapped in {t: <node>, f, m}.
+        val node = when {
+            has("p") -> this
+            opt("t") is JSONObject -> getJSONObject("t")
+            else -> return null
+        }
+
+        val props = node.optJSONObject("p") ?: return null
+        val keys = props.optJSONArray("k") ?: return null
+        val values = props.optJSONArray("v") ?: return null
+
+        var resultIdx = -1
+        var errorIdx = -1
+        for (i in 0 until keys.length()) {
+            when (keys.optString(i)) {
+                "result" -> resultIdx = i
+                "error" -> errorIdx = i
+            }
+        }
+
+        if (resultIdx >= 0) {
+            val resultNode = values.optJSONObject(resultIdx) ?: return null
+            val result = decode(resultNode)
+            if (result != null && result != JSONObject.NULL) return result
+        }
+
+        if (errorIdx >= 0) {
+            val errorNode = values.optJSONObject(errorIdx) ?: return null
+            val isNotFound = errorNode.optJSONObject("p")?.optJSONArray("k")?.let { k ->
+                (0 until k.length()).any { k.optString(it) == "isNotFound" }
+            } == true
+            if (isNotFound) return null
+            throw Exception("Server error")
+        }
+
+        return null
+    }
+
+    private fun serializeString(value: String): String {
+        val sb = StringBuilder(value.length)
+        for (c in value) {
+            when (c) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\b' -> sb.append("\\b")
+                '\t' -> sb.append("\\t")
+                '\u000C' -> sb.append("\\f")
+                '<' -> sb.append("\\x3C")
+                '\u2028' -> sb.append("\\u2028")
+                '\u2029' -> sb.append("\\u2029")
+                else -> sb.append(c)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun deserializeString(value: String): String {
+        if (!value.contains('\\')) return value
+        val sb = StringBuilder(value.length)
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '\\' && i + 1 < value.length) {
+                when (val e = value[i + 1]) {
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'b' -> { sb.append('\b'); i += 2 }
+                    'f' -> { sb.append('\u000C'); i += 2 }
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    'x' -> {
+                        if (i + 3 < value.length) {
+                            val code = value.substring(i + 2, i + 4).toIntOrNull(16)
+                            if (code != null) { sb.append(code.toChar()); i += 4 }
+                            else { sb.append(c); i++ }
+                        } else { sb.append(c); i++ }
+                    }
+                    'u' -> {
+                        if (i + 5 < value.length) {
+                            val code = value.substring(i + 2, i + 6).toIntOrNull(16)
+                            if (code != null) { sb.append(code.toChar()); i += 6 }
+                            else { sb.append(c); i++ }
+                        } else { sb.append(c); i++ }
+                    }
+                    else -> { sb.append(e); i += 2 }
+                }
+            } else {
+                sb.append(c); i++
+            }
+        }
+        return sb.toString()
+    }
+
     private companion object {
         const val MIN_IMAGE_SIGNATURE_SIZE = 12
         const val IMAGE_NAME_LENGTH = 36
@@ -648,5 +721,10 @@ internal class InkStory(context: MangaLoaderContext) :
         const val API_HOST = "api.inuko.me"
         const val SECRET_KEY = "UySkp0BzPhwlvP2V"
         val SECRET_KEY_BYTES = SECRET_KEY.toByteArray()
+
+        const val FN_CATALOGUE = "5e920c6f2538a89f74b8cc297001d862340f690c4684e8ab6c14522960998b2e"
+        const val FN_BOOK = "f1eb190aebb53f98ebd70df7ef5ec57105819b52503dba8d8943811d2bced2f2"
+        const val FN_CHAPTERS = "1c9d8e028fe5eab8c867ee5fc39b0a75acc20270c6cecf479cfd582404e947bc"
+        const val FN_CHAPTER = "c342d30c43b5931eec428542eb9d2bf68431a41a046ae931929f8f018d7f5505"
     }
 }
