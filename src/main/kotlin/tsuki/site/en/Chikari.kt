@@ -20,6 +20,7 @@ import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 import tsuki.model.YEAR_UNKNOWN
 
+import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.parseJson
 import tsuki.util.oneOrThrowIfMany
@@ -27,6 +28,7 @@ import tsuki.util.oneOrThrowIfMany
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
@@ -119,13 +121,13 @@ class Chikari(context: MangaLoaderContext) :
     private fun parseMangaItem(item: JSONObject): Manga? {
         val slug = item.optString("slug").takeIf { it.isNotEmpty() } ?: return null
         val title = item.optString("title").takeIf { it.isNotEmpty() } ?: return null
-        val url = "/series/$slug".toAbsoluteUrl(domain)
+        val url = "/series/$slug"
         return Manga(
             id = generateUid(slug),
             title = title,
             altTitles = emptySet(),
             url = url,
-            publicUrl = url,
+            publicUrl = url.toAbsoluteUrl(domain),
             rating = normalizeRating(item.optDouble("rating", 0.0)),
             contentRating = parseContentRating(item.optBoolean("is_nsfw", false)),
             coverUrl = item.optString("cover_url").takeIf { it.isNotEmpty() },
@@ -133,6 +135,29 @@ class Chikari(context: MangaLoaderContext) :
             state = parseStatus(item.optString("status")),
             authors = emptySet(),
             source = source,
+        )
+    }
+
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val segments = link.pathSegments
+        if (segments.getOrNull(0) != "series") return null
+        val slug = segments.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
+        val url = "/series/$slug"
+        return getDetails(
+            Manga(
+                id = generateUid(slug),
+                title = slug,
+                altTitles = emptySet(),
+                url = url,
+                publicUrl = url.toAbsoluteUrl(domain),
+                rating = RATING_UNKNOWN,
+                contentRating = null,
+                coverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
         )
     }
 
@@ -269,7 +294,7 @@ class Chikari(context: MangaLoaderContext) :
         val number: Double? = if (numberRaw == null || numberRaw == JSONObject.NULL) null
         else dto.optDouble("number")
         val token = number?.toString()?.removeSuffix(".0") ?: "oneshot"
-        val baseUrl = "/reader/$slug/$token".toAbsoluteUrl(domain)
+        val baseUrl = "/reader/$slug/$token"
 
         val displayTitle = if (number == null) "Oneshot" else "Chapter $token"
 
@@ -312,7 +337,7 @@ class Chikari(context: MangaLoaderContext) :
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         try {
-            val parsed = chapter.url.toHttpUrl()
+            val parsed = chapter.url.toAbsoluteUrl(domain).toHttpUrl()
             val segments = parsed.pathSegments
             // /reader/<slug>/<token>?scan=<scanSlug>
             if (segments.size < 3) return emptyList()
@@ -404,38 +429,38 @@ class Chikari(context: MangaLoaderContext) :
             "action" to "Action",
             "adult" to "Adult",
             "adventure" to "Adventure",
-            "award-winning" to "Award Winning",
-            "boys-love" to "Boys Love",
+            "award_winning" to "Award Winning",
+            "boys_love" to "Boys Love",
             "comedy" to "Comedy",
             "doujinshi" to "Doujinshi",
             "drama" to "Drama",
             "ecchi" to "Ecchi",
             "erotica" to "Erotica",
             "fantasy" to "Fantasy",
-            "gender-bender" to "Gender Bender",
-            "girls-love" to "Girls Love",
+            "gender_bender" to "Gender Bender",
+            "girls_love" to "Girls Love",
             "gourmet" to "Gourmet",
             "harem" to "Harem",
             "historical" to "Historical",
             "horror" to "Horror",
             "josei" to "Josei",
-            "mahou-shoujo" to "Mahou Shoujo",
-            "martial-arts" to "Martial Arts",
+            "mahou_shoujo" to "Mahou Shoujo",
+            "martial_arts" to "Martial Arts",
             "mature" to "Mature",
             "mecha" to "Mecha",
             "music" to "Music",
             "mystery" to "Mystery",
             "psychological" to "Psychological",
             "romance" to "Romance",
-            "school-life" to "School Life",
+            "school_life" to "School Life",
             "sci-fi" to "Sci-Fi",
             "seinen" to "Seinen",
             "shotacon" to "Shotacon",
             "shoujo" to "Shoujo",
-            "shoujo-ai" to "Shoujo Ai",
+            "shoujo_ai" to "Shoujo Ai",
             "shounen" to "Shounen",
-            "shounen-ai" to "Shounen Ai",
-            "slice-of-life" to "Slice of Life",
+            "shounen_ai" to "Shounen Ai",
+            "slice_of_life" to "Slice of Life",
             "smut" to "Smut",
             "sports" to "Sports",
             "supernatural" to "Supernatural",

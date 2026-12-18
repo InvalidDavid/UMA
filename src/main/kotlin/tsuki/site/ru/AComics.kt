@@ -19,7 +19,9 @@ import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
 
+import tsuki.util.LinkResolver
 import tsuki.util.attrAsAbsoluteUrl
+import tsuki.util.attrAsRelativeUrl
 import tsuki.util.generateUid
 import tsuki.util.insertCookies
 import tsuki.util.mapNotNullToSet
@@ -33,6 +35,7 @@ import tsuki.util.toAbsoluteUrl
 import androidx.collection.ArrayMap
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.HttpUrl
 import org.jsoup.nodes.Document
 import java.util.EnumSet
 import kotlin.collections.toSet
@@ -123,13 +126,14 @@ internal class AComics(context: MangaLoaderContext) :
     private fun parseMangaList(docs: Document): List<Manga> {
         return docs.select("section.serial-card").map {
             val a = it.selectFirstOrThrow("a.cover")
-            val url = a.attrAsAbsoluteUrl("href") + "/about"
+            val url = a.attrAsRelativeUrl("href") + "/about"
             Manga(
-                id = generateUid(url),
+                // ids were made from the absolute url; keep them
+                id = generateUid("https://acomics.ru$url"),
                 url = url,
                 title = it.selectFirstOrThrow("h2.title a").text(),
                 altTitles = emptySet(),
-                publicUrl = url,
+                publicUrl = url.toAbsoluteUrl(domain),
                 rating = RATING_UNKNOWN,
                 contentRating = if (isNsfwSource) ContentRating.ADULT else null,
                 coverUrl = a.selectFirstOrThrow("img").attrAsAbsoluteUrl("data-real-src"),
@@ -170,7 +174,7 @@ internal class AComics(context: MangaLoaderContext) :
         val author = doc.selectFirst("p.serial-about-authors a")?.textOrNull()
         return manga.copy(
             tags = tags,
-            description = doc.selectFirst("section.serial-about-text p")?.text(),
+            description = doc.selectFirst("section.serial-about-text")?.textOrNull(),
             authors = setOfNotNull(author),
             chapters = listOf(
                 MangaChapter(
@@ -188,8 +192,30 @@ internal class AComics(context: MangaLoaderContext) :
         )
     }
 
+    override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+        val slug = link.pathSegments.firstOrNull()?.takeIf { it.startsWith("~") && it.length > 1 } ?: return null
+        val url = "/$slug/about"
+        val doc = webClient.httpGet(url.toAbsoluteUrl(domain)).parseHtml()
+        return getDetails(
+            Manga(
+                id = generateUid("https://acomics.ru$url"),
+                url = url,
+                title = doc.selectFirstOrThrow("h1").text(),
+                altTitles = emptySet(),
+                publicUrl = url.toAbsoluteUrl(domain),
+                rating = RATING_UNKNOWN,
+                contentRating = if (isNsfwSource) ContentRating.ADULT else null,
+                coverUrl = doc.selectFirst("meta[property=og:image]")?.attrAsAbsoluteUrl("content"),
+                tags = emptySet(),
+                state = null,
+                authors = emptySet(),
+                source = source,
+            ),
+        )
+    }
+
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-        val doc = webClient.httpGet(chapter.url + "1").parseHtml()
+        val doc = webClient.httpGet((chapter.url + "1").toAbsoluteUrl(domain)).parseHtml()
         val totalPages = doc.selectFirstOrThrow("nav.reader-navigator[data-issue-count]")
             .attr("data-issue-count")
             .toInt()
