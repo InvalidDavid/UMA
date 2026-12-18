@@ -131,7 +131,7 @@ internal class EXHentai(context: MangaLoaderContext) :
             Locale.GERMAN,
             Locale("hu"),
             Locale.ITALIAN,
-            Locale("kr"),
+            Locale("ko"),
             Locale("pl"),
             Locale("pt"),
             Locale("ru"),
