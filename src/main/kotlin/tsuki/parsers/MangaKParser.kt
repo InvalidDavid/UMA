@@ -41,6 +41,7 @@ import java.util.Locale
 import java.util.TimeZone
 import okhttp3.Interceptor
 import okhttp3.Response
+import okhttp3.HttpUrl
 
 internal abstract class MangaKParser(
     context: MangaLoaderContext,
@@ -104,6 +105,8 @@ internal abstract class MangaKParser(
         availableStates = EnumSet.of(
             MangaState.ONGOING,
             MangaState.FINISHED,
+            MangaState.PAUSED,
+            MangaState.ABANDONED
         ),
         availableContentTypes = EnumSet.of(
             ContentType.MANGA,
