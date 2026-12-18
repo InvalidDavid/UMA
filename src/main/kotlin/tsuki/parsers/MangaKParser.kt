@@ -33,13 +33,12 @@ import tsuki.util.json.mapJSON
 import tsuki.util.json.mapJSONNotNullToSet
 import tsuki.util.json.mapJSONToSet
 
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.EnumSet
 import java.util.Locale
-import okhttp3.HttpUrl
+import java.util.TimeZone
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -53,8 +52,6 @@ internal abstract class MangaKParser(
 
     private val apiUrl: String get() = "https://api.$domain"
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
-
     override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
         super.onCreateConfig(keys)
         keys.add(userAgentKey)
@@ -62,13 +59,25 @@ internal abstract class MangaKParser(
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val response = chain.proceed(request)
-        if (!response.isSuccessful && request.url.host.matches(IMAGE_FALLBACK_REGEX)) {
-            response.close()
-            val newUrl = request.url.newBuilder().host(FALLBACK_IMAGE_HOST).build()
-            return chain.proceed(request.newBuilder().url(newUrl).build())
+        if (!request.url.host.matches(IMAGE_FALLBACK_REGEX)) {
+            return chain.proceed(request)
         }
-        return response
+        val urls = listOf(
+            request.url,
+            request.url.newBuilder().setQueryParameter("v", "1").build(),
+            request.url.newBuilder().host(FALLBACK_IMAGE_HOST).build(),
+        )
+        for (url in urls.dropLast(1)) {
+            val response = try {
+                chain.proceed(request.newBuilder().url(url).build())
+            } catch (e: IOException) {
+                if (chain.call().isCanceled()) throw e
+                continue
+            }
+            if (response.isSuccessful) return response
+            response.close()
+        }
+        return chain.proceed(request.newBuilder().url(urls.last()).build())
     }
 
     override val availableSortOrders: Set<SortOrder> = EnumSet.of(
@@ -82,22 +91,19 @@ internal abstract class MangaKParser(
         SortOrder.ALPHABETICAL,
     )
 
-    override val filterCapabilities: MangaListFilterCapabilities
-        get() = MangaListFilterCapabilities(
-            isSearchSupported = true,
-            isSearchWithFiltersSupported = true,
-            isMultipleTagsSupported = true,
-            isTagsExclusionSupported = true,
-            isAuthorSearchSupported = true
-        )
+    override val filterCapabilities = MangaListFilterCapabilities(
+        isSearchSupported = true,
+        isSearchWithFiltersSupported = true,
+        isMultipleTagsSupported = true,
+        isTagsExclusionSupported = true,
+        isAuthorSearchSupported = true,
+    )
 
     override suspend fun getFilterOptions() = MangaListFilterOptions(
         availableTags = fetchTags(),
         availableStates = EnumSet.of(
             MangaState.ONGOING,
             MangaState.FINISHED,
-            MangaState.PAUSED,
-            MangaState.ABANDONED,
         ),
         availableContentTypes = EnumSet.of(
             ContentType.MANGA,
@@ -129,8 +135,6 @@ internal abstract class MangaKParser(
     }
 
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
-        val allExcludedTags = filter.tagsExclude.map { it.key }.toMutableSet()
-
         val url = buildString {
             append(apiUrl)
             append("/titles/search?page=")
@@ -152,18 +156,12 @@ internal abstract class MangaKParser(
                 }
             }
 
-            filter.query?.trim()?.takeIf { it.isNotEmpty() }?.let { q ->
-                val cleaned = q
-                    .filter { it.isLetterOrDigit() || it == ' ' }
-                    .trim()
-                    .take(50)
-                if (cleaned.isNotEmpty()) {
-                    append("&q=")
-                    append(cleaned.urlEncoded())
-                }
+            filter.query?.trim()?.take(QUERY_LENGTH_LIMIT)?.takeIf { it.isNotEmpty() }?.let { q ->
+                append("&q=")
+                append(q.urlEncoded())
             }
 
-            filter.author?.trim()?.takeIf { it.isNotEmpty() }?.let { author ->
+            filter.author?.toSlug()?.takeIf { it.isNotEmpty() }?.let { author ->
                 append("&author=")
                 append(author.urlEncoded())
             }
@@ -173,21 +171,20 @@ internal abstract class MangaKParser(
                 append(filter.tags.joinToString(",") { it.key })
             }
 
-            if (allExcludedTags.isNotEmpty()) {
+            if (filter.tagsExclude.isNotEmpty()) {
                 append("&exclude=")
-                append(allExcludedTags.joinToString(","))
+                append(filter.tagsExclude.joinToString(",") { it.key })
             }
 
             filter.types.oneOrThrowIfMany()?.let {
+                val value = when (it) {
+                    ContentType.MANGA -> "manga"
+                    ContentType.MANHWA -> "manhwa"
+                    ContentType.MANHUA -> "manhua"
+                    else -> return@let
+                }
                 append("&type=")
-                append(
-                    when (it) {
-                        ContentType.MANGA -> "manga"
-                        ContentType.MANHWA -> "manhwa"
-                        ContentType.MANHUA -> "manhua"
-                        else -> return@let
-                    },
-                )
+                append(value)
             }
 
             filter.contentRating.oneOrThrowIfMany()?.let {
@@ -202,29 +199,25 @@ internal abstract class MangaKParser(
             }
 
             filter.demographics.oneOrThrowIfMany()?.let {
+                val value = when (it) {
+                    Demographic.SHOUJO -> "shoujo"
+                    Demographic.SEINEN -> "seinen"
+                    Demographic.SHOUNEN -> "shounen"
+                    Demographic.JOSEI -> "josei"
+                    else -> return@let
+                }
                 append("&demographic=")
-                append(
-                    when (it) {
-                        Demographic.SHOUJO -> "shoujo"
-                        Demographic.SEINEN -> "seinen"
-                        Demographic.SHOUNEN -> "shounen"
-                        Demographic.JOSEI -> "josei"
-                        else -> return@let
-                    },
-                )
+                append(value)
             }
 
             filter.states.oneOrThrowIfMany()?.let {
+                val value = when (it) {
+                    MangaState.ONGOING -> "ongoing"
+                    MangaState.FINISHED -> "completed"
+                    else -> return@let
+                }
                 append("&status=")
-                append(
-                    when (it) {
-                        MangaState.ONGOING -> "ongoing"
-                        MangaState.FINISHED -> "completed"
-                        MangaState.PAUSED -> "hiatus"
-                        MangaState.ABANDONED -> "cancelled"
-                        else -> return@let
-                    },
-                )
+                append(value)
             }
         }
 
@@ -277,12 +270,9 @@ internal abstract class MangaKParser(
             MangaTag(genre.getString("name").toTitleCase(sourceLocale), slug, source)
         }.orEmpty()
 
-    override suspend fun getDetails(manga: Manga): Manga = coroutineScope {
+    override suspend fun getDetails(manga: Manga): Manga {
         val json = webClient.httpGet("$apiUrl/titles/${manga.url}").parseJson()
             .getJSONObject("data").getJSONObject("title")
-
-        val cv = json.optLong("cv")
-        val chaptersDeferred = async { fetchChapters(manga.url, cv) }
 
         val authors = json.optJSONArray("authors")?.mapJSONNotNullToSet {
             it.optString("name").nullIfEmpty()
@@ -291,16 +281,7 @@ internal abstract class MangaKParser(
             it.optString("name").nullIfEmpty()
         }.orEmpty()
 
-        val contentRating = json.optString("content_rating").nullIfEmpty()?.let {
-            when (it) {
-                "safe" -> ContentRating.SAFE
-                "suggestive" -> ContentRating.SUGGESTIVE
-                "erotica", "pornographic" -> ContentRating.ADULT
-                else -> null
-            }
-        }
-
-        manga.copy(
+        return manga.copy(
             title = json.optString("name").nullIfEmpty() ?: manga.title,
             altTitles = json.parseAltTitles().ifEmpty { manga.altTitles },
             description = json.optString("summary").nullIfEmpty() ?: manga.description,
@@ -308,31 +289,39 @@ internal abstract class MangaKParser(
             authors = authors + artists,
             state = json.optString("status").toMangaState() ?: manga.state,
             rating = json.optDouble("rating", 0.0).toRating(),
-            contentRating = contentRating ?: manga.contentRating,
-            chapters = chaptersDeferred.await(),
+            contentRating = json.optString("content_rating").nullIfEmpty().toContentRating() ?: manga.contentRating,
+            chapters = fetchChapters(manga.url, json.optLong("cv")),
         )
     }
 
     private suspend fun fetchChapters(id: String, cv: Long): List<MangaChapter> {
         val json = webClient.httpGet("$apiUrl/titles/$id/chapters?cv=$cv").parseJson()
-        val chapters = json.getJSONObject("data").getJSONArray("chapters").mapJSON { it }
-        val total = chapters.size
-        return chapters.mapIndexed { index, chapter ->
-            MangaChapter(
-                id = generateUid(chapter.getString("id")),
-                title = chapter.optString("name").nullIfEmpty(),
-                number = chapter.optDouble("chapter_number", Double.NaN)
-                    .takeUnless { it.isNaN() }
-                    ?.toFloat()
-                    ?: (total - index).toFloat(),
-                volume = 0,
-                url = chapter.getString("url"),
-                scanlator = null,
-                uploadDate = dateFormat.parseSafe(chapter.optString("updated_at").substringBefore('.')),
-                branch = null,
-                source = source,
+        val chaptersArray = json.getJSONObject("data").getJSONArray("chapters")
+        val total = chaptersArray.length()
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val result = ArrayList<MangaChapter>(total)
+        for (i in total - 1 downTo 0) {
+            val chapter = chaptersArray.getJSONObject(i)
+            result.add(
+                MangaChapter(
+                    id = generateUid(chapter.getString("id")),
+                    title = chapter.optString("name").nullIfEmpty(),
+                    number = chapter.optDouble("chapter_number", Double.NaN)
+                        .takeUnless { it.isNaN() }
+                        ?.toFloat()
+                        ?: (total - i).toFloat(),
+                    volume = 0,
+                    url = chapter.getString("url"),
+                    scanlator = null,
+                    uploadDate = dateFormat.parseSafe(chapter.optString("updated_at").substringBefore('.')),
+                    branch = null,
+                    source = source,
+                ),
             )
-        }.reversed()
+        }
+        return result
     }
 
     // /titles/<id>-<slug>: the default resolver would keep the whole path as the url, and the API wants the id
@@ -348,13 +337,18 @@ internal abstract class MangaKParser(
         val doc = webClient.httpGet("https://$domain${chapter.url}").parseHtml()
         val raw = doc.selectFirst("script#__NEXT_DATA__")?.data()
             ?: throw ParseException("Cannot find chapter data", chapter.url)
-        val images = JSONObject(raw)
+        val initialChapter = JSONObject(raw)
             .getJSONObject("props")
             .getJSONObject("pageProps")
             .getJSONObject("initialChapter")
-            .getJSONArray("images")
-        return (0 until images.length()).map { i ->
-            val imageUrl = images.getString(i)
+        val images = initialChapter.optJSONArray("images")?.let { arr ->
+            (0 until arr.length()).mapNotNull { arr.optString(it).nullIfEmpty() }
+        }?.ifEmpty { null }
+            ?: initialChapter.optJSONArray("pages")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("url")?.nullIfEmpty() }
+            }?.ifEmpty { null }
+            ?: throw ParseException("Cannot find chapter pages", chapter.url)
+        return images.map { imageUrl ->
             MangaPage(
                 id = generateUid(imageUrl),
                 url = imageUrl,
@@ -363,6 +357,11 @@ internal abstract class MangaKParser(
             )
         }
     }
+
+    private fun String.toSlug() = lowercase(Locale.US)
+        .replace(SLUG_DROP_REGEX, "")
+        .trim()
+        .replace(WHITESPACE_REGEX, "-")
 
     private fun Double.toRating() = if (this > 0.0) (this / 5.0).toFloat() else RATING_UNKNOWN
 
@@ -376,6 +375,9 @@ internal abstract class MangaKParser(
 
     companion object {
         private const val FALLBACK_IMAGE_HOST = "rx.rzyn.net"
+        private const val QUERY_LENGTH_LIMIT = 50
         private val IMAGE_FALLBACK_REGEX = Regex("rx\\.qvzr[a-z]\\.org")
+        private val SLUG_DROP_REGEX = Regex("[^a-z0-9\\s-]")
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }
