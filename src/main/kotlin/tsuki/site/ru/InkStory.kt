@@ -323,8 +323,6 @@ internal class InkStory(context: MangaLoaderContext) :
     private fun String?.isNsfw() =
         this.equals("EROTIC", ignoreCase = true) || this.equals("PORNOGRAPHIC", ignoreCase = true)
 
-    // ---------- Interceptor: Anubis + image XOR ----------
-
     @Volatile
     private var anubisPassedAt: Long = 0L
 
@@ -519,8 +517,6 @@ internal class InkStory(context: MangaLoaderContext) :
     }
 
     private enum class ImageCodec { SEC, XOR }
-
-    // ---------- Seroval payload / response ----------
 
     private fun serovalPayload(data: Any?): String {
         var nextId = 0

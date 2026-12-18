@@ -36,7 +36,7 @@ import java.util.TimeZone
 class RimuScans(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.RIMUSCANS, pageSize = 20) {
 
-    override val configKeyDomain = ConfigKey.Domain("rimuscan.fr")
+    override val configKeyDomain = ConfigKey.Domain("rimucomics.com")
 
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.FRENCH).apply {
         timeZone = TimeZone.getTimeZone("UTC")
