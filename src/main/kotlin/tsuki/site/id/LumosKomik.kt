@@ -38,7 +38,7 @@ import java.util.Locale
 internal class LumosKomik(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.LUMOSKOMIK, pageSize = 24) {
 
-    override val configKeyDomain = ConfigKey.Domain("03.lumosgg.com")
+    override val configKeyDomain = ConfigKey.Domain("01.lumosgg.top")
 
     private val baseUrl = "https://$domain"
 
@@ -85,7 +85,7 @@ internal class LumosKomik(context: MangaLoaderContext) :
                 val value = input.attr("value").trim()
                 val name = input.parent()?.selectFirst("span.truncate")?.text()?.trim()
                 if (value.isNotEmpty() && !name.isNullOrEmpty()) {
-                    MangaTag(name, value, source)
+                    MangaTag(name.replaceFirstChar { it.titlecase(Locale.ROOT) }, value, source)
                 } else null
             }
             .toSet()
@@ -178,7 +178,7 @@ internal class LumosKomik(context: MangaLoaderContext) :
             .toSet()
             .map { name ->
                 MangaTag(
-                    title = name,
+                    title = name.replaceFirstChar { it.titlecase(Locale.ROOT) },
                     key = name.lowercase(Locale.ROOT).replace(" ", "-"),
                     source = source,
                 )
@@ -231,7 +231,9 @@ internal class LumosKomik(context: MangaLoaderContext) :
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
-        return doc.select("img[src*=\"file/comic\"], img[src*=\"imgsvr\"]")
+        val images = doc.select("#reader-pages img[src*=\"/comic/\"]")
+            .ifEmpty { doc.select("img[src*=\"file/comic\"], img[src*=\"imgsvr\"][src*=\"/comic/\"]") }
+        return images
             .mapNotNull { img ->
                 val src = img.attr("abs:src")
                 if (src.isBlank() || src.contains("/api/image/p/")) {
