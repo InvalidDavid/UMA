@@ -217,7 +217,7 @@ abstract class KeyoappV2(
         val html = json.optString("html").takeIf { it.isNotBlank() } ?: return emptyList()
         val doc = Jsoup.parse(html, baseUrl)
 
-        val selector = popularMangaSelector() ?: "a.group[href]"
+        val selector = popularMangaSelector() ?: "a[href]:has(h2)"
         return doc.select(selector)
             .filterNot { it.isNovel() }
             .map(::searchEntryToManga)
