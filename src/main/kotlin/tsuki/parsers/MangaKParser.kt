@@ -89,7 +89,7 @@ internal abstract class MangaKParser(
         SortOrder.POPULARITY_TODAY,
         SortOrder.POPULARITY_WEEK,
         SortOrder.POPULARITY_MONTH,
-        SortOrder.ALPHABETICAL,
+        // SortOrder.ALPHABETICAL,
     )
 
     override val filterCapabilities = MangaListFilterCapabilities(
