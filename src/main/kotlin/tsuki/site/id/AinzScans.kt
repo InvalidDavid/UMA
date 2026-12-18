@@ -353,9 +353,11 @@ internal class AinzScans(context: MangaLoaderContext) :
         }
     }
 
-    // The API hands out uploads on adminv2.ainzscans01.com, which refuses the site's own Referer;
+    // The API hands out uploads on adminv2.ainzscans01.com, which no longer resolves;
     // the site serves the same /api/uploads/ paths itself.
     private fun onSiteDomain(url: String): String {
+        // some covers come back as bare paths (/api/uploads/...)
+        if (url.startsWith("/")) return "https://$domain$url"
         val httpUrl = url.toHttpUrlOrNull() ?: return url
         if (!httpUrl.encodedPath.startsWith("/api/uploads/")) return url
         return httpUrl.newBuilder().host(domain).build().toString()
