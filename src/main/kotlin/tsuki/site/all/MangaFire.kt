@@ -732,7 +732,57 @@ internal abstract class MangaFireParser(
         }
     }
 
-    override suspend fun getRelatedManga(seed: Manga): List<Manga> = emptyList()
+    override suspend fun getRelatedManga(seed: Manga): List<Manga> {
+        val hid = extractHid(seed.url)
+        val url = "https://$domain/api/v2/titles/$hid/recommendations?languages[]=$siteLang&page=1&limit=30"
+
+        return try {
+            val response = apiGetJsonWithRetry(url)
+            val items = response.optJSONArray("data") ?: return emptyList()
+
+            val mangas = mutableListOf<Manga>()
+            for (i in 0 until items.length()) {
+                try {
+                    val obj = items.getJSONObject(i)
+                    val title = obj.getString("title")
+                    val slug = obj.optString("slug").nullIfEmpty()
+                    val cover = posterUrl(obj.optJSONObject("poster"))
+                    val urlPath = obj.optString("url").nullIfEmpty()
+                        ?: "/title/${obj.getString("id")}${slug?.let { "-$it" } ?: ""}"
+
+                    mangas.add(
+                        Manga(
+                            id = generateUid(urlPath),
+                            url = urlPath,
+                            publicUrl = "https://$domain$urlPath",
+                            title = title,
+                            coverUrl = cover,
+                            source = source,
+                            altTitles = emptySet(),
+                            largeCoverUrl = null,
+                            authors = emptySet(),
+                            contentRating = null,
+                            rating = RATING_UNKNOWN,
+                            state = null,
+                            tags = emptySet(),
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            mangas
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ParseException) {
+            throw e
+        } catch (e: Exception) {
+            throw ParseException(
+                "Failed to load related manga: ${e.message}",
+                url,
+                e,
+            )
+        }
+    }
 
     override val authUrl: String get() = "https://$domain"
     override suspend fun isAuthorized(): Boolean = true
