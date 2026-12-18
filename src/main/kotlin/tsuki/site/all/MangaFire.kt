@@ -776,11 +776,7 @@ internal abstract class MangaFireParser(
         } catch (e: ParseException) {
             throw e
         } catch (e: Exception) {
-            throw ParseException(
-                "Failed to load related manga: ${e.message}",
-                url,
-                e,
-            )
+            throw ParseException("Failed to load related manga: ${e.message}", url, e)
         }
     }
 
