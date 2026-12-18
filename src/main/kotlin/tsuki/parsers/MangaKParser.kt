@@ -87,6 +87,7 @@ internal abstract class MangaKParser(
         SortOrder.POPULARITY_TODAY,
         SortOrder.POPULARITY_WEEK,
         SortOrder.POPULARITY_MONTH,
+        SortOrder.ALPHABETICAL,
     )
 
     override val filterCapabilities = MangaListFilterCapabilities(
@@ -149,6 +150,7 @@ internal abstract class MangaKParser(
                     SortOrder.UPDATED -> append("&sort=latest")
                     SortOrder.NEWEST -> append("&sort=newest")
                     SortOrder.RATING -> append("&sort=rating")
+                    SortOrder.ALPHABETICAL -> append("&sort=alphabetical")
                     else -> append("&sort=latest")
                 }
             }
