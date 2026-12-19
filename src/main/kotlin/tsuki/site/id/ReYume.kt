@@ -31,7 +31,7 @@ import kotlin.collections.dropLast
 
 @MangaSourceParser("REYUME", "ReYume", "id")
 internal class ReYume(context: MangaLoaderContext) :
-    ZeistMangaParser(context, MangaParserSource.REYUME, "www.re-yume.my.id") {
+    ZeistMangaParser(context, MangaParserSource.REYUME, "www.re-yume.my.id", pageSize = 20) {
 
     override val selectTags = "a[rel=tag]"
 
@@ -175,8 +175,31 @@ internal class ReYume(context: MangaLoaderContext) :
                 MangaTag(key = tag, title = tag, source = source)
             }
         }
-        return super.fetchAvailableTags()
+        return fetchSeriesLabels().ifEmpty { super.fetchAvailableTags() }
     }
+
+    // The site has no genre list: its series posts carry their genres as Blogger labels, next to
+    // status/type/project labels, rating numbers and the series' own name (used on one series only).
+    private suspend fun fetchSeriesLabels(): Set<MangaTag> {
+        val entries = webClient.httpGet("https://$domain/feeds/posts/summary/-/Series?alt=json&max-results=500")
+            .parseJson().getJSONObject("feed").optJSONArray("entry") ?: return emptySet()
+        val counts = HashMap<String, Int>()
+        for (i in 0 until entries.length()) {
+            val categories = entries.getJSONObject(i).optJSONArray("category") ?: continue
+            for (j in 0 until categories.length()) {
+                val term = categories.getJSONObject(j).optString("term").trim()
+                counts[term] = (counts[term] ?: 0) + 1
+            }
+        }
+        return counts.filter { (term, count) ->
+            count >= 2 && term.length > 1 && term.toDoubleOrNull() == null && term.lowercase() !in notGenres
+        }.keys.mapToSet { MangaTag(key = it, title = it, source = source) }
+    }
+
+    private val notGenres = setOf(
+        "series", "project", "chapter", "ongoing", "completed", "dropped", "new", "hot", "trending",
+        "manga", "manhwa", "manhua", "jp", "cn", "kr", "oneshot",
+    )
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
