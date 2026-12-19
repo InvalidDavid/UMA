@@ -139,7 +139,6 @@ internal abstract class GroupleParser(
         availableStates = EnumSet.of(MangaState.FINISHED, MangaState.ABANDONED, MangaState.UPCOMING),
     )
 
-    // null: the site still serves the old HTML list (e.g. AllHentai)
     private class CatalogInfo(
         val genres: Map<String, String>,
         val idsByName: Map<String, String>,
