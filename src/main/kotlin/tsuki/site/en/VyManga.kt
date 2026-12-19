@@ -28,7 +28,6 @@ import tsuki.util.parseHtml
 import tsuki.util.parseSafe
 import tsuki.util.requireSrc
 import tsuki.util.selectFirstOrThrow
-import tsuki.util.selectLast
 import tsuki.util.src
 import tsuki.util.textOrNull
 import tsuki.util.toAbsoluteUrl
@@ -124,14 +123,14 @@ internal class VyManga(context: MangaLoaderContext) :
             append(page.toString())
         }
         val doc = webClient.httpGet(url).parseHtml()
-        return doc.select(".comic-item").map { div ->
+        return doc.select(".comic-item, .comic-card").map { div ->
             val href = div.selectFirstOrThrow("a").attrAsRelativeUrl("href")
             Manga(
                 id = generateUid(href),
                 url = href,
                 publicUrl = href.toAbsoluteUrl(domain),
-                coverUrl = div.selectFirst(".comic-image img")?.src(),
-                title = div.selectFirst(".comic-title")?.text().orEmpty(),
+                coverUrl = div.selectFirst(".comic-image img, img.v2-cover")?.src(),
+                title = div.selectFirst(".comic-title, h3")?.text().orEmpty(),
                 altTitles = emptySet(),
                 rating = RATING_UNKNOWN,
                 tags = emptySet(),
@@ -147,10 +146,9 @@ internal class VyManga(context: MangaLoaderContext) :
         val doc = webClient.httpGet("https://$domain/search").parseHtml()
 
         val tags = mutableSetOf<MangaTag>()
-        doc.select(".check-genre div div:has(.checkbox-genre)").forEach { element ->
-            val label = element.selectFirst("label")?.text()?.trim()
-            val input = element.selectFirst(".checkbox-genre")
-            val key = input?.attr("data-value")?.trim()
+        doc.select(".checkbox-genre").forEach { element ->
+            val label = element.text().trim()
+            val key = element.attr("data-value").trim()
 
             if (!label.isNullOrBlank() && !key.isNullOrBlank()) {
                 tags += MangaTag(
@@ -166,34 +164,40 @@ internal class VyManga(context: MangaLoaderContext) :
     override suspend fun getDetails(manga: Manga): Manga {
         val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
         val simpleDateFormat = SimpleDateFormat("MMM dd, yyy", sourceLocale)
+        val stats = doc.select("h1 ~ div span")
         return manga.copy(
-            tags = doc.select("div.col-md-7 p a[href*=genre]").mapToSet { a ->
+            title = doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() } ?: manga.title,
+            tags = doc.select("dl dd a[href*=/genre/]").mapToSet { a ->
                 MangaTag(
                     key = a.attr("href").substringAfterLast('/'),
                     title = a.text(),
                     source = source,
                 )
             },
-            description = doc.selectFirst("div.summary p.content")?.text().orEmpty(),
-            state = when (doc.selectLast("div.col-md-7 p:contains(Status) span")?.text()?.lowercase()) {
-                "ongoing" -> MangaState.ONGOING
-                "completed" -> MangaState.FINISHED
-                else -> null
+            description = doc.selectFirst("div.summary .content")?.text().orEmpty(),
+            state = stats.firstNotNullOfOrNull {
+                when (it.ownText().lowercase()) {
+                    "ongoing" -> MangaState.ONGOING
+                    "completed" -> MangaState.FINISHED
+                    else -> null
+                }
             },
-            rating = doc.selectFirst("div.col-md-7 p:contains(Rating)")?.text()?.substringAfterLast(':')
-                ?.substringBefore('/')?.toFloat() ?: RATING_UNKNOWN,
+            // "9.67/10"
+            rating = doc.selectFirst("h1 ~ div strong")?.text()?.toFloatOrNull()?.div(10f) ?: RATING_UNKNOWN,
             chapters = doc.select("div.list div.list-group a").mapChapters(reversed = true) { i, a ->
                 val url = a.attrAsRelativeUrl("href")
+                val name = a.selectFirst(".v2-ch-name, span")?.textOrNull()
                 MangaChapter(
-                    id = generateUid(url),
-                    title = a.selectFirst("span")?.textOrNull(),
+                    // the href is an encrypted redirect that changes on every load
+                    id = generateUid("${manga.url}#${a.id()}#$name"),
+                    title = name,
                     number = i + 1f,
                     volume = 0,
                     url = url,
                     scanlator = null,
                     uploadDate = parseChapterDate(
                         simpleDateFormat,
-                        a.selectFirst("p")?.text(),
+                        a.selectFirst(".v2-ch-date, p")?.text(),
                     ),
                     branch = null,
                     source = source,
