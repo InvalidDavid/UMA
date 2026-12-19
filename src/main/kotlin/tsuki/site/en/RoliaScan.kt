@@ -139,10 +139,11 @@ internal class RoliaScan(context: MangaLoaderContext) :
         val id = optString("id")
         val fullUrl = withMangaId(url, id)
         return Manga(
+            // the API's url is absolute; ids were made from it
             id = generateUid(fullUrl),
             title = optString("title").unescapeHtml(),
             altTitles = emptySet(),
-            url = fullUrl,
+            url = fullUrl.toRelativeUrl(domain),
             publicUrl = url.nullIfEmpty()?.toAbsoluteUrl(domain)
                 ?: url.toRelativeUrl(domain).toAbsoluteUrl(domain),
             rating = optString("score").toFloatOrNull() ?: RATING_UNKNOWN,
