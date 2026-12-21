@@ -65,7 +65,7 @@ internal class PersistentWebView(context: MangaLoaderContext) {
 
     private suspend fun evaluateJs(webView: Any, script: String): String? =
         suspendCancellableCoroutine { continuation ->
-            postToMain(continuation) {
+            postToMainAction(continuation) {
                 val callbackClass = Class.forName("android.webkit.ValueCallback", false, webViewClass.classLoader)
                 val callback = Proxy.newProxyInstance(
                     callbackClass.classLoader,
@@ -84,6 +84,23 @@ internal class PersistentWebView(context: MangaLoaderContext) {
                     .invoke(webView, script, callback)
             }
         }
+
+    private fun postToMainAction(continuation: CancellableContinuation<*>, block: () -> Unit) {
+        val accepted = handler.javaClass.getMethod("post", Runnable::class.java).invoke(
+            handler,
+            Runnable {
+                if (!continuation.isActive) return@Runnable
+                try {
+                    block()
+                } catch (error: Throwable) {
+                    if (continuation.isActive) continuation.resumeWithException(error)
+                }
+            },
+        ) as Boolean
+        if (!accepted && continuation.isActive) {
+            continuation.resumeWithException(IllegalStateException("Android main thread rejected WebView work"))
+        }
+    }
 
     private suspend fun <T> onMain(block: () -> T): T =
         suspendCancellableCoroutine { continuation ->
@@ -119,13 +136,18 @@ internal class PersistentWebView(context: MangaLoaderContext) {
             } catch (_: ClassNotFoundException) {
                 return null
             }
-            return generateSequence(context.javaClass) { it.superclass }
-                .flatMap { it.declaredFields.asSequence() }
-                .firstOrNull { androidContextClass.isAssignableFrom(it.type) }
-                ?.let { field ->
-                    field.isAccessible = true
-                    field.get(context)
+            var currentClass: Class<*>? = context.javaClass
+            while (currentClass != null) {
+                val field = currentClass.declaredFields.firstOrNull {
+                    androidContextClass.isAssignableFrom(it.type)
                 }
+                if (field != null) {
+                    field.isAccessible = true
+                    return field.get(context)
+                }
+                currentClass = currentClass.superclass
+            }
+            return null
         }
 
         fun createMainThreadHandler(classLoader: ClassLoader): Any {
