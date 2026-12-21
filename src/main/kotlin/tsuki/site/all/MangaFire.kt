@@ -28,6 +28,7 @@ import tsuki.util.decrypt.Bytes.decodeHex
 import tsuki.util.generateUid
 import tsuki.util.parseJson
 import tsuki.util.nullIfEmpty
+import tsuki.util.PersistentWebView
 
 import okhttp3.Interceptor
 import org.jsoup.Jsoup
@@ -139,11 +140,27 @@ internal class VrfSigner(
         val origin = "https://${domainProvider()}"
         val script = buildKeyExtractorScript()
 
-        val raw = try {
-            context.evaluateJs("$origin/", script)
-        } catch (_: Exception) {
+        val persistentWebView = try {
+            PersistentWebView(context)
+        } catch (_: UnsupportedOperationException) {
             null
-        } ?: pollForResult(origin)
+        }
+        val raw = if (persistentWebView != null) {
+            withTimeoutOrNull(KEY_EXTRACT_TIMEOUT_MS.milliseconds) {
+                persistentWebView.evaluateJsUntil(
+                    baseUrl = "$origin/",
+                    startScript = script,
+                    resultScript = "window.__mfKeysResult || (window.__mfKeysError ? '$ERROR_SENTINEL:' + window.__mfKeysError : '')",
+                )
+            } ?: throw ParseException("Timed out while reading MangaFire API keys", origin)
+        } else {
+            val initialResult = try {
+                context.evaluateJs("$origin/", script)
+            } catch (_: Exception) {
+                null
+            }
+            initialResult ?: pollForResult(origin)
+        }
 
         val unwrapped = try {
             val parsed = JSONTokener(raw).nextValue()
