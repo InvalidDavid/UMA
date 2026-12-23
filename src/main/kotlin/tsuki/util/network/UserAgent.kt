@@ -2,75 +2,139 @@ package tsuki.util.network
 
 import okhttp3.Headers
 
+/**
+ * Changes a known browser User-Agent to its phone equivalent.
+ *
+ * [chromeVersion] supplies a fallback Chrome version when the input is not a recognized browser.
+ */
 fun Headers.Builder.setMobileUserAgent(chromeVersion: () -> String? = { null }): Headers.Builder =
     set("User-Agent", requireNotNull(get("User-Agent")).toMobileUserAgent(chromeVersion))
 
+/**
+ * Changes a known mobile browser User-Agent to its desktop equivalent.
+ *
+ * [chromeVersion] supplies a fallback Chrome version when the input is not a recognized browser.
+ */
 fun Headers.Builder.setDesktopUserAgent(chromeVersion: () -> String? = { null }): Headers.Builder =
     set("User-Agent", requireNotNull(get("User-Agent")).toDesktopUserAgent(chromeVersion))
 
-fun String.toMobileUserAgent(chromeVersion: () -> String? = { null }): String = when {
-    "Chrome/" in this || "Chromium/" in this || "Edg/" in this -> {
-        when {
-            "Android" in this && "Mobile" in this -> this
-            "Android" in this -> replacePlatform("(Linux; Android 10; K)").withMobileSafari()
-            else -> (chromeVersion()?.let(::windowsChrome) ?: this)
-                .replacePlatform("(Linux; Android 10; K)")
-                .withMobileSafari()
-                .replace(" Edg/", " EdgA/")
-        }
+/**
+ * Rewrites this browser User-Agent for a phone. If it cannot be identified, uses the Chrome version returned by
+ * [chromeVersion], or keeps this value when the provider returns `null`.
+ */
+fun String.toMobileUserAgent(chromeVersion: () -> String? = { null }): String =
+    when (browser()) {
+        Browser.CHROMIUM -> chromeOnPhone()
+        Browser.FIREFOX -> firefoxOnPhone() ?: fallbackMobile(chromeVersion)
+        Browser.WEBKIT -> safariOnIphone()
+        null -> fallbackMobile(chromeVersion)
     }
-    "Firefox/" in this -> {
-        val rv = FIREFOX_RV.find(this)?.groupValues?.get(1)
-        when {
-            "Android" in platformToken() && "Mobile" in platformToken() -> this
-            rv != null -> replacePlatform("(Android 10; Mobile; rv:$rv)")
-                .replace(GECKO, "Gecko/$rv")
-            else -> this
-        }
-    }
-    "Safari/" in this || "AppleWebKit/" in this -> {
-        if ("iPhone" in platformToken()) this else {
-            val iphone = replacePlatform("(iPhone; CPU iPhone OS ${iosVersion()} like Mac OS X)")
-            when {
-                " Mobile/" in iphone -> iphone
-                SAFARI.containsMatchIn(iphone) -> iphone.replace(SAFARI, " Mobile/15E148 Safari/604.1")
-                else -> "$iphone Mobile/15E148"
-            }
-        }
-    }
-    else -> chromeVersion()?.let(::windowsChrome)?.replacePlatform("(Linux; Android 10; K)")?.withMobileSafari() ?: this
+
+/**
+ * Rewrites this browser User-Agent for a desktop. If it cannot be identified, uses the Chrome version returned by
+ * [chromeVersion], or keeps this value when the provider returns `null`.
+ */
+fun String.toDesktopUserAgent(chromeVersion: () -> String? = { null }): String =
+    when (browser()) {
+        Browser.CHROMIUM -> chromeOnWindows()
+        Browser.FIREFOX -> firefoxOnWindows()
+        Browser.WEBKIT -> safariOnMac()
+        null -> chromeVersion()?.let(::windowsChrome) ?: this
+    } ?: (chromeVersion()?.let(::windowsChrome) ?: this)
+
+private enum class Browser {
+    CHROMIUM,
+    FIREFOX,
+    WEBKIT,
 }
 
-fun String.toDesktopUserAgent(chromeVersion: () -> String? = { null }): String = when {
-    "Android" !in platformToken() && "Mobile" !in platformToken() -> this
-    "Chrome/" in this || "Chromium/" in this || "Edg" in this -> {
-        replacePlatform("(Windows NT 10.0; Win64; x64)")
-            .replace(" Mobile Safari/", " Safari/")
-            .replace(WEBVIEW_VERSION, "")
-            .replace(" EdgA/", " Edg/")
+private fun String.browser(): Browser? {
+    val platform = platformToken()
+    if (platform.isEmpty()) return null
+
+    return when {
+        ("iPhone" in platform || "iPad" in platform || "iPod" in platform) &&
+            ("AppleWebKit/" in this || "FxiOS/" in this || "CriOS/" in this) -> Browser.WEBKIT
+        "Chrome/" in this || "Chromium/" in this || "Edg/" in this || "EdgA/" in this ||
+            "CriOS/" in this || "OPR/" in this -> Browser.CHROMIUM
+        "Firefox/" in this -> Browser.FIREFOX
+        "Safari/" in this || "AppleWebKit/" in this -> Browser.WEBKIT
+        else -> null
     }
-    "Firefox/" in this -> {
-        val rv = FIREFOX_RV.find(this)?.groupValues?.get(1)
-        if (rv == null) this else replacePlatform("(Windows NT 10.0; Win64; x64; rv:$rv)")
-            .replace(GECKO, "Gecko/20100101")
+}
+
+private fun String.chromeOnPhone(): String = when {
+    "Android" in platformToken() && "Mobile" in this -> this
+    "Android" in platformToken() -> withMobileSafari()
+    else -> replacePlatform("(Linux; Android 10; K)")
+        .withMobileSafari()
+        .replace(" Edg/", " EdgA/")
+}
+
+private fun String.chromeOnWindows(): String = if (
+    "Android" !in platformToken() && "Mobile" !in this
+) {
+    this
+} else {
+    replacePlatform("(Windows NT 10.0; Win64; x64)")
+        .replace(" Mobile Safari/", " Safari/")
+        .replace(WEBVIEW_VERSION, "")
+        .replace(" EdgA/", " Edg/")
+}
+
+private fun String.firefoxOnPhone(): String? {
+    val platform = platformToken()
+    if (platform.startsWith("(Android") && "Mobile" in platform) return this
+    val version = FIREFOX_RV.find(this)?.groupValues?.get(1) ?: return null
+    return replacePlatform("(Android 10; Mobile; rv:$version)")
+        .replace(GECKO, "Gecko/$version")
+}
+
+private fun String.firefoxOnWindows(): String? {
+    if ("Android" !in platformToken()) return this
+    val version = FIREFOX_RV.find(this)?.groupValues?.get(1) ?: return null
+    return replacePlatform("(Windows NT 10.0; Win64; x64; rv:$version)")
+        .replace(GECKO, "Gecko/20100101")
+}
+
+private fun String.safariOnIphone(): String {
+    if ("iPhone" in platformToken()) return this
+    val iphone = replacePlatform("(iPhone; CPU iPhone OS ${iosVersion()} like Mac OS X)")
+    return when {
+        " Mobile/" in iphone -> iphone
+        SAFARI.containsMatchIn(iphone) -> iphone.replace(SAFARI, " Mobile/15E148 Safari/604.1")
+        else -> "$iphone Mobile/15E148"
     }
-    "Safari/" in this || "AppleWebKit/" in this -> replacePlatform("(Macintosh; Intel Mac OS X 10_15_7)")
+}
+
+private fun String.safariOnMac(): String = if ("Macintosh" in platformToken()) {
+    this
+} else {
+    replacePlatform("(Macintosh; Intel Mac OS X 10_15_7)")
         .replace(MOBILE_BUILD, "")
         .replace(SAFARI, " Safari/605.1.15")
-    else -> chromeVersion()?.let(::windowsChrome) ?: this
 }
 
+private fun String.fallbackMobile(chromeVersion: () -> String?): String =
+    chromeVersion()?.let(::windowsChrome)
+        ?.replacePlatform("(Linux; Android 10; K)")
+        ?.withMobileSafari()
+        ?: this
+
 private fun String.platformToken() = PLATFORM.find(this)?.value.orEmpty()
+
 private fun String.replacePlatform(platform: String) = replaceFirst(PLATFORM, platform)
+
 private fun String.withMobileSafari() = replaceFirst(" Safari/", " Mobile Safari/")
+
 private fun windowsChrome(version: String) =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version.0.0.0 Safari/537.36"
 
 private fun String.iosVersion(): String {
     IOS_VERSION.find(platformToken())?.let { return it.groupValues[1] }
-    val match = SAFARI_VERSION.find(this) ?: return "18_6"
-    val major = match.groupValues[1].toIntOrNull() ?: return "18_6"
-    return if (major < 26) "${match.groupValues[1]}_${match.groupValues[2]}" else "18_6"
+    val version = SAFARI_VERSION.find(this) ?: return "18_6"
+    val major = version.groupValues[1].toIntOrNull() ?: return "18_6"
+    return if (major < 26) "${version.groupValues[1]}_${version.groupValues[2]}" else "18_6"
 }
 
 private val PLATFORM = Regex("""\([^)]*\)""")

@@ -6,6 +6,11 @@ import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 
+/**
+ * Refreshes a source's base URL on the first request and moves requests from its previous host to the new one.
+ *
+ * The [fetch] callback runs lazily once per interceptor instance, when the first request arrives.
+ */
 class BaseUrlFetchInterceptor(
     private val baseUrl: () -> String,
     private val fetch: () -> Unit,

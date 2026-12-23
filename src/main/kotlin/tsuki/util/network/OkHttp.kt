@@ -16,13 +16,16 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** Cache policy used by the GET and HEAD helpers when no explicit policy is supplied. */
 val DEFAULT_CACHE_CONTROL: CacheControl =
     CacheControl.Builder().maxAge(10, TimeUnit.MINUTES).build()
 
+/** Thrown by [OkHttpClient.call] when success is required and the response status is not 2xx. */
 class HttpStatusException(
     val statusCode: Int,
 ) : IOException("HTTP request failed with status $statusCode")
 
+/** Executes a GET request, optionally tagging it with a browser [fetch] type. */
 suspend fun OkHttpClient.get(
     url: String,
     headers: Headers = Headers.Builder().build(),
@@ -31,6 +34,7 @@ suspend fun OkHttpClient.get(
     ensureSuccess: Boolean = true,
 ): Response = get(url.toHttpUrl(), headers, fetch, cacheControl, ensureSuccess)
 
+/** Executes a GET request for an already-parsed [url]. */
 suspend fun OkHttpClient.get(
     url: HttpUrl,
     headers: Headers = Headers.Builder().build(),
@@ -48,6 +52,7 @@ suspend fun OkHttpClient.get(
     ensureSuccess,
 )
 
+/** Executes a POST request, optionally tagging it with a browser [fetch] type. */
 suspend fun OkHttpClient.post(
     url: String,
     body: RequestBody,
@@ -56,6 +61,7 @@ suspend fun OkHttpClient.post(
     ensureSuccess: Boolean = true,
 ): Response = post(url.toHttpUrl(), body, headers, fetch, ensureSuccess)
 
+/** Executes a POST request for an already-parsed [url]. */
 suspend fun OkHttpClient.post(
     url: HttpUrl,
     body: RequestBody,
@@ -72,6 +78,7 @@ suspend fun OkHttpClient.post(
     ensureSuccess,
 )
 
+/** Executes a PUT request. */
 suspend fun OkHttpClient.put(
     url: String,
     body: RequestBody,
@@ -79,6 +86,7 @@ suspend fun OkHttpClient.put(
     ensureSuccess: Boolean = true,
 ): Response = put(url.toHttpUrl(), body, headers, ensureSuccess)
 
+/** Executes a PUT request for an already-parsed [url]. */
 suspend fun OkHttpClient.put(
     url: HttpUrl,
     body: RequestBody,
@@ -93,6 +101,7 @@ suspend fun OkHttpClient.put(
     ensureSuccess,
 )
 
+/** Executes a PATCH request. */
 suspend fun OkHttpClient.patch(
     url: String,
     body: RequestBody,
@@ -100,6 +109,7 @@ suspend fun OkHttpClient.patch(
     ensureSuccess: Boolean = true,
 ): Response = patch(url.toHttpUrl(), body, headers, ensureSuccess)
 
+/** Executes a PATCH request for an already-parsed [url]. */
 suspend fun OkHttpClient.patch(
     url: HttpUrl,
     body: RequestBody,
@@ -114,12 +124,14 @@ suspend fun OkHttpClient.patch(
     ensureSuccess,
 )
 
+/** Executes a DELETE request without a body. */
 suspend fun OkHttpClient.delete(
     url: String,
     headers: Headers = Headers.Builder().build(),
     ensureSuccess: Boolean = true,
 ): Response = delete(url.toHttpUrl(), headers, ensureSuccess)
 
+/** Executes a DELETE request without a body for an already-parsed [url]. */
 suspend fun OkHttpClient.delete(
     url: HttpUrl,
     headers: Headers = Headers.Builder().build(),
@@ -133,6 +145,7 @@ suspend fun OkHttpClient.delete(
     ensureSuccess,
 )
 
+/** Executes a DELETE request with a body. */
 suspend fun OkHttpClient.delete(
     url: String,
     body: RequestBody,
@@ -140,6 +153,7 @@ suspend fun OkHttpClient.delete(
     ensureSuccess: Boolean = true,
 ): Response = delete(url.toHttpUrl(), body, headers, ensureSuccess)
 
+/** Executes a DELETE request with a body for an already-parsed [url]. */
 suspend fun OkHttpClient.delete(
     url: HttpUrl,
     body: RequestBody,
@@ -154,6 +168,7 @@ suspend fun OkHttpClient.delete(
     ensureSuccess,
 )
 
+/** Executes a HEAD request. */
 suspend fun OkHttpClient.head(
     url: String,
     headers: Headers = Headers.Builder().build(),
@@ -161,6 +176,7 @@ suspend fun OkHttpClient.head(
     ensureSuccess: Boolean = true,
 ): Response = head(url.toHttpUrl(), headers, cacheControl, ensureSuccess)
 
+/** Executes a HEAD request for an already-parsed [url]. */
 suspend fun OkHttpClient.head(
     url: HttpUrl,
     headers: Headers = Headers.Builder().build(),
@@ -176,6 +192,12 @@ suspend fun OkHttpClient.head(
     ensureSuccess,
 )
 
+/**
+ * Executes [request] cancellably and returns its response.
+ *
+ * Close the returned response after use. When [ensureSuccess] is true, non-2xx responses are closed and reported as
+ * [HttpStatusException].
+ */
 suspend fun OkHttpClient.call(
     request: Request,
     ensureSuccess: Boolean = true,

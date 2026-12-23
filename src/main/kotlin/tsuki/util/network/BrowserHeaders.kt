@@ -7,6 +7,12 @@ import okhttp3.Request
 import okhttp3.Response
 import java.util.Locale
 
+/**
+ * Adds browser-style fetch and language headers to requests tagged with [Fetch].
+ *
+ * Untagged requests are passed through unchanged. Explicit headers are preserved except that a tagged referrer may
+ * replace or remove `Referer` to follow browser referrer rules.
+ */
 class BrowserHeadersInterceptor(
     private val siteUrl: () -> String,
     private val locales: () -> List<Locale> = { listOf(Locale.getDefault()) },
@@ -110,6 +116,7 @@ class BrowserHeadersInterceptor(
     }
 }
 
+/** Installs [BrowserHeadersInterceptor] as a network interceptor. */
 fun okhttp3.OkHttpClient.Builder.addBrowserHeaders(
     siteUrl: () -> String,
     locales: () -> List<Locale> = { listOf(Locale.getDefault()) },

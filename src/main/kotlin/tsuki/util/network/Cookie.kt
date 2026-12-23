@@ -4,16 +4,21 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
 
+/**
+ * Adds cookies for [domain] and its subdomains, replacing matching names while preserving other request cookies.
+ */
 fun OkHttpClient.Builder.addCookies(
     domain: () -> String,
     cookies: () -> List<Pair<String, String>>,
 ): OkHttpClient.Builder = addNetworkInterceptor(CookieInterceptor(domain, cookies))
 
+/** List-valued variant of [addCookies]. */
 fun OkHttpClient.Builder.addCookies(
     domain: () -> String,
     cookies: List<Pair<String, String>>,
 ): OkHttpClient.Builder = addCookies(domain) { cookies }
 
+/** Adds or replaces one cookie for [domain] and its subdomains. */
 fun OkHttpClient.Builder.addCookie(
     domain: () -> String,
     cookie: Pair<String, String>,

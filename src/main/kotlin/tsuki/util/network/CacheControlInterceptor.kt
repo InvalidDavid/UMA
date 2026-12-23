@@ -3,6 +3,11 @@ package tsuki.util.network
 import okhttp3.Interceptor
 import okhttp3.Response
 
+/**
+ * Applies a request's positive `max-age` when a successful response has cache directives but no explicit lifetime.
+ *
+ * Responses marked `no-store`, `no-cache`, `private`, or with an explicit `max-age` are left unchanged.
+ */
 class CacheControlInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()

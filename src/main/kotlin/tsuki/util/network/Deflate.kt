@@ -9,6 +9,7 @@ import okio.Source
 import okio.buffer
 import java.util.zip.Inflater
 
+/** Decodes zlib-wrapped or raw response bodies whose `Content-Encoding` is `deflate`. */
 class DeflateInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request())

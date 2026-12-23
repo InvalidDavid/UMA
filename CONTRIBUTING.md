@@ -39,6 +39,8 @@ This is a living guide. If you find incorrect or missing information, open an [i
     - [String, date, and common parser helpers](#string-date-and-common-parser-helpers)
     - [Stable IDs and source-aware URLs](#stable-ids-and-source-aware-urls)
   - [UMA utilities](#uma-utilities)
+    - [Network utilities](#network-utilities)
+    - [Persistent WebView](#persistent-webview)
     - [Next.js and React Flight payloads](#nextjs-and-react-flight-payloads)
     - [Protocol Buffers](#protocol-buffers)
     - [Turnstile integration](#turnstile-integration)
@@ -657,6 +659,95 @@ Tsuki model constructors change across releases. Follow the actual model declara
 ### UMA utilities
 
 These helpers are implemented in UMA rather than general Tsuki APIs. Their sources are in `src/main/kotlin/tsuki/util/`. The `decrypt/` and `protobuf/` subpackages contain cryptographic or codec implementations; use public entry points rather than depending on internal implementation classes.
+
+#### Network utilities
+
+The reusable OkHttp helpers live in `tsuki.util.network`. They are opt-in: add the relevant interceptor to the client used by your parser, and tag browser-like requests with a `Fetch` value. Untagged requests are not changed by `BrowserHeadersInterceptor`; explicitly supplied headers are preserved unless `.from(page)` requires replacing or removing `Referer` for browser referrer rules.
+
+```kotlin
+import okhttp3.OkHttpClient
+import tsuki.util.network.Fetch
+import tsuki.util.network.addBrowserHeaders
+import tsuki.util.network.get
+
+val client = OkHttpClient.Builder()
+    .addBrowserHeaders(siteUrl = { "https://example.com/" })
+    .build()
+
+suspend fun loadCatalog(): String {
+    val response = client.get(
+        "https://example.com/catalog",
+        fetch = Fetch.DOCUMENT.from("https://example.com/"),
+    )
+    return response.use { it.body.string() }
+}
+```
+
+`Fetch` describes the request's browser Network-panel category:
+
+| `Fetch` value | Typical use |
+| --- | --- |
+| `Fetch.DOCUMENT` | HTML navigation or form submission |
+| `Fetch.XHR` | JSON/API, fetch, or XHR request |
+| `Fetch.SCRIPT` | JavaScript bundle or script |
+| `Fetch.IMAGE` | Image |
+| `Fetch.MEDIA` | Audio/video |
+| `Fetch.NONE` | Do not add browser fetch headers; a `.from(page)` referrer can still be applied |
+
+Use `.from(pageUrl)` when the request was initiated by a page. Relative page paths resolve against `siteUrl`; the interceptor applies a same-origin referrer in full, reduces a cross-origin referrer to its origin, and removes it for an HTTPS-to-HTTP downgrade. The current implementation sets `Accept`, `Accept-Language`, and `Sec-Fetch-*` headers for tagged requests; it does not set a User-Agent. `setMobileUserAgent` and `setDesktopUserAgent` transform a `User-Agent` already present in an `okhttp3.Headers.Builder`. Supply a Chrome version provider only when a fallback browser identity is appropriate:
+
+```kotlin
+import okhttp3.Headers
+import tsuki.util.network.setMobileUserAgent
+
+val headers = Headers.Builder()
+    .set("User-Agent", existingUserAgent)
+    .setMobileUserAgent { installedChromeVersion }
+    .build()
+```
+
+`OkHttp.kt` provides suspend extensions `get`, `post`, `put`, `patch`, `delete`, and `head` for `OkHttpClient`, plus `call(request)`. URL strings and `HttpUrl` values are accepted; request headers can be passed explicitly. GET and HEAD use `DEFAULT_CACHE_CONTROL` (a ten-minute max age) unless overridden. By default, non-2xx responses are closed and reported as `HttpStatusException`; pass `ensureSuccess = false` when the caller needs to inspect the response itself. Always close returned responses, for example with `use`.
+
+Other opt-in helpers in the package:
+
+- `rateLimit(permits, period, interval, shouldLimit)` adds a sliding-window limit and optional minimum spacing to matching requests. Invalid permit counts or durations are rejected.
+- `addCookies(domain, cookies)` adds or replaces only the named cookies for the specified host and its subdomains; unrelated request cookies are retained.
+- `CacheControlInterceptor` may be used when a successful response has a cache directive that does not explicitly set `max-age`, `private`, `no-cache`, or `no-store`. It applies the request's positive `max-age` as a public response cache lifetime; use it only when that override is appropriate for the source.
+- `DeflateInterceptor` decodes `Content-Encoding: deflate` responses, including zlib-wrapped and raw DEFLATE streams.
+- `XorInterceptor` transforms successful response bodies using a fixed byte key or a request-dependent key provider. Add it only for a source whose response format is known to use XOR; it is not encryption.
+- `BaseUrlFetchInterceptor` can fetch a refreshed base URL and move matching requests to the updated host, preserving the path and adjusting tagged referrer data.
+
+Interceptors are not installed automatically. Configure only the ones required by the source, and do not use them to bypass a website's access controls or terms.
+
+#### Persistent WebView
+
+`tsuki.util.PersistentWebView` is an internal Android helper for a source that must run JavaScript in an Android WebView. Construct it with the parser's `MangaLoaderContext` and call `evaluateJsUntil` from a coroutine:
+
+```kotlin
+import kotlinx.coroutines.withTimeout
+import tsuki.util.PersistentWebView
+import kotlin.time.Duration.Companion.seconds
+
+val result = withTimeout(10.seconds) {
+    PersistentWebView(context).evaluateJsUntil(
+        baseUrl = "https://example.com/",
+        startScript = """
+            (async function() {
+                try {
+                    window.__result = await fetch("/api/data").then(response => response.text());
+                } catch (error) {
+                    window.__error = String(error);
+                }
+            })();
+        """.trimIndent(),
+        resultScript = "window.__result || (window.__error ? 'ERROR:' + window.__error : '')",
+    )
+}
+```
+
+The helper loads a blank document with `baseUrl` as its origin, enables JavaScript and DOM storage, waits for the document to finish loading, evaluates `startScript` once, then evaluates `resultScript` every 100 ms until it returns a nonblank value. The JavaScript context stays alive across those evaluations. The result is the JavaScript string value (or its serialized value); the helper does not fetch a page URL by itself. Relative `fetch()` calls and `location.origin` use `baseUrl`.
+
+The operation has no built-in timeout, so wrap it with `withTimeout`/`withTimeoutOrNull` and handle timeout or script errors. Cancellation also runs cleanup: loading is stopped and the WebView is destroyed on Android's main thread. This helper requires an Android context and WebView runtime; construction throws `UnsupportedOperationException` when no Android context is available. Use it only for trusted source scripts, since JavaScript is enabled. For a parser that can run without Android WebView, provide a non-WebView fallback where possible. `MangaFire.kt` is an in-repository example of polling for a JavaScript-produced result.
 
 #### Next.js and React Flight payloads
 

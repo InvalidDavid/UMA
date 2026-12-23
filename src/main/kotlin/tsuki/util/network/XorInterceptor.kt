@@ -11,7 +11,13 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 
-class XorInterceptor(
+/**
+ * Applies a cyclic XOR transform to successful response bodies when [keyProvider] returns a key.
+ *
+ * @param contentType optional media type override for the transformed response
+ * @param keyProvider returns the key for a request, or `null` when its response should be left unchanged
+ */
+open class XorInterceptor(
     private val contentType: MediaType? = null,
     private val keyProvider: (Request) -> ByteArray?,
 ) : Interceptor {
@@ -39,7 +45,7 @@ class XorInterceptor(
         val decodedSource = XorSource(original.source(), key).buffer()
         val decodedBody = object : ResponseBody() {
             override fun contentType() = contentType ?: original.contentType()
-            override fun contentLength() = -1L
+            override fun contentLength() = original.contentLength()
             override fun source(): BufferedSource = decodedSource
         }
         return response.newBuilder().body(decodedBody).build()

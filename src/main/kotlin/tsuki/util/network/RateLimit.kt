@@ -12,6 +12,11 @@ import kotlin.concurrent.withLock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
+/**
+ * Limits matching requests with a sliding window and optional minimum spacing between dispatches.
+ *
+ * Multiple calls add rules to the same builder; the first matching [shouldLimit] predicate governs a request.
+ */
 fun OkHttpClient.Builder.rateLimit(
     permits: Int,
     period: Duration = 1.seconds,
