@@ -12,6 +12,14 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.time.Duration.Companion.milliseconds
 
+/**
+ * Runs a source script in a temporary Android WebView and polls for its result.
+ *
+ * The WebView is created and used on Android's main thread, then destroyed when evaluation completes or is cancelled.
+ * Callers must apply their own timeout. Construction fails when the context does not expose an Android context.
+ *
+ * @param context parser context that provides the Android context
+ */
 internal class PersistentWebView(context: MangaLoaderContext) {
     private val androidContext = findAndroidContext(context)
         ?: throw UnsupportedOperationException("Android context is unavailable")
@@ -19,6 +27,16 @@ internal class PersistentWebView(context: MangaLoaderContext) {
     private val webViewClass = Class.forName("android.webkit.WebView", false, context.javaClass.classLoader)
     private val handler = createMainThreadHandler(context.javaClass.classLoader)
 
+    /**
+     * Loads a blank document at [baseUrl], evaluates [startScript] once, then polls [resultScript] until it is nonblank.
+     *
+     * The document's origin is [baseUrl], so relative JavaScript requests use that origin. JavaScript and DOM storage
+     * are enabled. The returned string is the value received from `evaluateJavascript`.
+     *
+     * @param baseUrl base URL and origin for the blank WebView document
+     * @param startScript script evaluated once after the document is ready
+     * @param resultScript script evaluated repeatedly until it returns a nonblank value
+     */
     suspend fun evaluateJsUntil(
         baseUrl: String,
         startScript: String,
