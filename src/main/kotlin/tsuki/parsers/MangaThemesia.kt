@@ -218,6 +218,7 @@ abstract class MangaThemesia(
             ).toSet()
         } else {
             doc.select(".author, .artist, .fmed span, .tsinfo .imptdt:contains(Author) i, .spe span:contains(Author) a")
+                .not(".vcard") // "Posted By": the uploader, not the author
                 .mapNotNull { it.text().cleanAuthor() }
                 .toSet()
         }
