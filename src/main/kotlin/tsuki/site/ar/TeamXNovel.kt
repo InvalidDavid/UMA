@@ -25,7 +25,6 @@ import tsuki.util.flattenTo
 import tsuki.util.mapToSet
 import tsuki.util.oneOrThrowIfMany
 import tsuki.util.parseHtml
-import tsuki.util.parseSafe
 import tsuki.util.requireElementById
 import tsuki.util.requireSrc
 import tsuki.util.selectFirstOrThrow
@@ -38,17 +37,15 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.jsoup.nodes.Element
-import java.text.SimpleDateFormat
 import java.util.EnumSet
-import java.util.Locale
 
 @MangaSourceParser("TEAMXNOVEL", "TeamXNovel", "ar")
 internal class TeamXNovel(context: MangaLoaderContext) :
-    PagedMangaParser(context, MangaParserSource.TEAMXNOVEL, 10) {
+    PagedMangaParser(context, MangaParserSource.TEAMXNOVEL, 40) {
 
     override val availableSortOrders: Set<SortOrder> = EnumSet.of(SortOrder.UPDATED, SortOrder.POPULARITY)
 
-    override val configKeyDomain = ConfigKey.Domain("olympustaff.com")
+    override val configKeyDomain = ConfigKey.Domain("fareeqx.com")
 
     override fun onCreateConfig(keys: MutableCollection<ConfigKey<*>>) {
         super.onCreateConfig(keys)
@@ -62,7 +59,6 @@ internal class TeamXNovel(context: MangaLoaderContext) :
 
     override suspend fun getFilterOptions() = MangaListFilterOptions(
         availableTags = fetchAvailableTags(),
-        availableStates = EnumSet.of(MangaState.ONGOING, MangaState.FINISHED, MangaState.ABANDONED),
         availableContentTypes = EnumSet.of(
             ContentType.MANGA,
             ContentType.MANHWA,
@@ -83,53 +79,39 @@ internal class TeamXNovel(context: MangaLoaderContext) :
                     append(page)
                 }
 
+                // The latest updates can't be filtered, the full catalog can
+                order == SortOrder.UPDATED && filter.tags.isEmpty() && filter.types.isEmpty() -> {
+                    append("/?page=")
+                    append(page)
+                }
+
                 else -> {
+                    append("/series?page=")
+                    append(page)
 
-                    if (order == SortOrder.UPDATED) {
-                        if (filter.tags.isNotEmpty() || filter.demographics.isNotEmpty()) {
-                            throw IllegalArgumentException("Updated sorting does not support other sorting filters")
-                        }
-                        append("/?page=")
-                        append(page.toString())
-                    } else {
-                        append("/series?page=")
-                        append(page.toString())
+                    filter.tags.oneOrThrowIfMany()?.let {
+                        append("&genre=")
+                        append(it.key.urlEncoded())
+                    }
 
-                        filter.tags.oneOrThrowIfMany()?.let {
-                            append("&genre=")
-                            append(it.key)
-                        }
-
-                        filter.types.forEach {
-                            append("&type=")
-                            append(
-                                when (it) {
-                                    ContentType.MANGA -> "مانجا ياباني"
-                                    ContentType.MANHWA -> "مانهوا كورية"
-                                    ContentType.MANHUA -> "مانها صيني"
-                                    else -> ""
-                                },
-                            )
-                        }
-
-                        filter.states.oneOrThrowIfMany()?.let {
-                            append("status=")
-                            append(
-                                when (it) {
-                                    MangaState.ONGOING -> "مستمرة"
-                                    MangaState.FINISHED -> "مكتمل"
-                                    MangaState.ABANDONED -> "متوقف"
-                                    else -> "مستمرة"
-                                },
-                            )
-                        }
+                    filter.types.oneOrThrowIfMany()?.let {
+                        append("&type=")
+                        append(
+                            when (it) {
+                                ContentType.MANGA -> "مانجا ياباني"
+                                ContentType.MANHWA -> "مانهوا كورية"
+                                ContentType.MANHUA -> "مانها صيني"
+                                else -> ""
+                            }.urlEncoded(),
+                        )
                     }
                 }
             }
         }
         val doc = webClient.httpGet(url).parseHtml()
         return doc.select("div.listupd .bs .bsx").ifEmpty {
-            doc.select("div.post-body .box")
+            // Not a.box, those are the popular titles shown beside every page
+            doc.select("div.post-body div.box")
         }.map { div ->
             val href = div.selectFirstOrThrow("a").attrAsRelativeUrl("href")
             Manga(
@@ -142,21 +124,25 @@ internal class TeamXNovel(context: MangaLoaderContext) :
                 contentRating = null,
                 coverUrl = div.selectFirstOrThrow("img").src()?.replace("thumbnail_", ""),
                 tags = emptySet(),
-                state = when (div.selectFirst(".status")?.text()) {
-                    "مستمرة" -> MangaState.ONGOING
-                    "مكتمل" -> MangaState.FINISHED
-                    "متوقف" -> MangaState.ABANDONED
-                    else -> null
-                },
+                state = parseState(div.selectFirst(".status")?.text()),
                 authors = emptySet(),
                 source = source,
             )
         }
     }
 
+    private fun parseState(status: String?): MangaState? = when (status) {
+        "مستمرة" -> MangaState.ONGOING
+        "مكتمل" -> MangaState.FINISHED
+        "متوقف" -> MangaState.PAUSED
+        "متروك" -> MangaState.ABANDONED
+        "قادم قريبًا" -> MangaState.UPCOMING
+        else -> null
+    }
+
     private suspend fun fetchAvailableTags(): Set<MangaTag> {
         val doc = webClient.httpGet("https://$domain/series").parseHtml()
-        return doc.requireElementById("select_genre").select("option").mapToSet {
+        return doc.requireElementById("select_genre").select("option[value]:not([value=''])").mapToSet {
             MangaTag(
                 key = it.attr("value"),
                 title = it.text().toTitleCase(sourceLocale),
@@ -179,15 +165,12 @@ internal class TeamXNovel(context: MangaLoaderContext) :
             }
         }
         return manga.copy(
-            state = when (doc.selectFirstOrThrow(".full-list-info:contains(الحالة:) a").text()) {
-                "مستمرة" -> MangaState.ONGOING
-                "مكتمل" -> MangaState.FINISHED
-                "متوقف" -> MangaState.ABANDONED
-                else -> null
-            },
+            title = doc.selectFirst(".author-info-title h1")?.text()?.ifEmpty { null } ?: manga.title,
+            coverUrl = manga.coverUrl ?: doc.selectFirst("meta[property=og:image]")?.attr("content"),
+            state = parseState(doc.selectFirstOrThrow(".full-list-info:contains(الحالة:) a").text()),
             tags = doc.select(".review-author-info a").mapToSet { a ->
                 MangaTag(
-                    key = a.attr("href").substringAfterLast("="),
+                    key = a.text(),
                     title = a.text(),
                     source = source,
                 )
@@ -195,31 +178,29 @@ internal class TeamXNovel(context: MangaLoaderContext) :
             description = doc.selectFirstOrThrow(".review-content").html(),
             chapters = run {
                 if (maxPageChapter == 1) {
-                    parseChapters(doc)
+                    parseChapters(doc, manga.url)
                 } else {
                     coroutineScope {
-                        val result = ArrayList(parseChapters(doc))
+                        val result = ArrayList(parseChapters(doc, manga.url))
                         result.ensureCapacity(result.size * maxPageChapter)
                         (2..maxPageChapter).map { i ->
                             async {
-                                loadChapters(mangaUrl, i)
+                                loadChapters(mangaUrl, manga.url, i)
                             }
                         }.awaitAll()
                             .flattenTo(result)
                         result
                     }
                 }
-            }.reversed(),
+            }.distinctBy { it.id }.reversed(), // Some chapters are listed twice
         )
     }
 
-    private suspend fun loadChapters(baseUrl: String, page: Int): List<MangaChapter> {
-        return parseChapters(webClient.httpGet("$baseUrl?page=$page").parseHtml().body())
+    private suspend fun loadChapters(baseUrl: String, mangaUrl: String, page: Int): List<MangaChapter> {
+        return parseChapters(webClient.httpGet("$baseUrl?page=$page").parseHtml().body(), mangaUrl)
     }
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd hh:mm:ss", Locale.getDefault())
-
-    private fun parseChapters(root: Element): List<MangaChapter> {
+    private fun parseChapters(root: Element, mangaUrl: String): List<MangaChapter> {
         // Try current website structure first (enhanced-chapters-grid)
         val chapters = root.select("div.enhanced-chapters-grid a.chapter-link").ifEmpty {
             // Fallback to potential alternative structures
@@ -231,7 +212,14 @@ internal class TeamXNovel(context: MangaLoaderContext) :
         }
 
         return chapters.map { element ->
-            val url = element.attrAsRelativeUrl("href")
+            val card = element.closest(".chapter-card")
+            // Paid chapters all link to "#", but their address follows the same pattern as the free ones
+            val isLocked = element.attr("href") == "#"
+            val url = if (isLocked) {
+                "$mangaUrl/${card?.attr("data-number")?.ifEmpty { null } ?: element.attr("data-bs-whatever")}"
+            } else {
+                element.attrAsRelativeUrl("href")
+            }
 
             // Extract chapter number and title from current structure
             val chpNum = element.select(".chapter-number").text()
@@ -254,27 +242,20 @@ internal class TeamXNovel(context: MangaLoaderContext) :
                 else -> finalChpTitle
             }
 
-            // Extract date from current structure, fallback to old structures
-            val dateText = element.select(".chapter-date").text().ifEmpty {
-                element.select("div.chapter-info div.chapter-date").text().ifEmpty {
-                    element.select("div.epl-date").text()
-                }
-            }.replace(Regex("^\\s*\\S+\\s+"), "") // Remove icon text if present
-
             // Try to extract chapter number from data attribute or URL
-            val chapterNumber = element.select("div.chapter-card").attr("data-number").toFloatOrNull()
+            val chapterNumber = card?.attr("data-number")?.toFloatOrNull()
                 ?: finalChpNum.filter { it.isDigit() || it == '.' }.toFloatOrNull()
                 ?: url.substringAfterLast('/').toFloatOrNull()
                 ?: 0f
 
             MangaChapter(
                 id = generateUid(url),
-                title = title,
+                title = if (isLocked) "🔒 $title" else title,
                 number = chapterNumber,
                 volume = 0,
                 url = url,
                 scanlator = null,
-                uploadDate = dateFormat.parseSafe(dateText),
+                uploadDate = card?.attr("data-date")?.toLongOrNull()?.times(1000L) ?: 0L,
                 branch = null,
                 source = source,
             )
@@ -284,7 +265,10 @@ internal class TeamXNovel(context: MangaLoaderContext) :
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
         val fullUrl = chapter.url.toAbsoluteUrl(domain)
         val doc = webClient.httpGet(fullUrl).parseHtml()
-        return doc.select(".image_list img, .image_list canvas").map { img ->
+        // A paid chapter leads back to the title page
+        val images = doc.select(".image_list img, .image_list canvas")
+        if (images.isEmpty()) throw Exception("Chapter is locked or has no pages")
+        return images.map { img ->
             val url = when {
                 img.hasAttr("src") -> img.requireSrc().toRelativeUrl(domain)
                 else -> img.attrAsRelativeUrl("data-src")
