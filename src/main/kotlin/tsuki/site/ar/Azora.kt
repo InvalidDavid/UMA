@@ -8,4 +8,7 @@ import tsuki.model.MangaParserSource
 
 @MangaSourceParser("AZORAMANGA", "Azora Manga", "ar")
 internal class Azora(context: MangaLoaderContext) :
-    IkenParser(context, MangaParserSource.AZORAMANGA, "azorafly.com", 24)
+    IkenParser(context, MangaParserSource.AZORAMANGA, "azorafly.com", 24) {
+
+    override val readPagesFromWebsite = true
+}

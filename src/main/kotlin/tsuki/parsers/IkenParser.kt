@@ -21,6 +21,7 @@ import tsuki.model.SortOrder
 import tsuki.model.YEAR_UNKNOWN
 
 import tsuki.util.generateUid
+import tsuki.util.parseHtml
 import tsuki.util.parseJson
 import tsuki.util.parseJsonArray
 
@@ -47,6 +48,9 @@ internal abstract class IkenParser(
     protected val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
     }
+
+    /** For sites whose chapter API only answers signed-in users: read the pages from the public chapter page. */
+    protected open val readPagesFromWebsite = false
 
     override val webClient by lazy {
         OkHttpWebClient(context.httpClient.newBuilder().build(), source)
@@ -378,6 +382,8 @@ internal abstract class IkenParser(
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
+        if (readPagesFromWebsite) return getPagesFromWebsite(chapter)
+
         val parts = chapter.url.split("#")
         if (parts.size != 2) return emptyList()
         val chapterId = parts[1].toIntOrNull() ?: return emptyList()
@@ -401,6 +407,26 @@ internal abstract class IkenParser(
 
         return images.map { img ->
             val imgUrl = img.optString("url", "").replace(" ", "%20")
+            MangaPage(
+                id = generateUid(imgUrl),
+                url = imgUrl,
+                preview = null,
+                source = source,
+            )
+        }
+    }
+
+    private suspend fun getPagesFromWebsite(chapter: MangaChapter): List<MangaPage> {
+        val headers = getRequestHeaders().newBuilder()
+            .set(CommonHeaders.ACCEPT, "text/html")
+            .build()
+        val doc = webClient.httpGet(baseUrl + chapter.url.substringBefore('#'), headers).parseHtml()
+        val images = doc.select(".comic-images-wrapper .image-container img")
+        // A locked chapter's page has no images at all.
+        if (images.isEmpty()) throw Exception("Chapter is locked or has no pages")
+
+        return images.map { img ->
+            val imgUrl = img.attr("src").replace(" ", "%20")
             MangaPage(
                 id = generateUid(imgUrl),
                 url = imgUrl,
