@@ -8,4 +8,7 @@ import tsuki.model.MangaParserSource
 
 @MangaSourceParser("VORTEXSCANS", "Vortex Scans", "en")
 internal class VortexScans(context: MangaLoaderContext) :
-    IkenParser(context, MangaParserSource.VORTEXSCANS, "vortexscans.org")
+    IkenParser(context, MangaParserSource.VORTEXSCANS, "vortexscans.org") {
+
+    override val readPagesFromWebsite = true
+}
